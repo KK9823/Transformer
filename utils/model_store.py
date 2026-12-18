@@ -1,0 +1,184 @@
+# Saved models. Each model has its own folder saved_models/<name>/ containing:
+#   info.json    hyperparameters, training settings, which dataset it was trained on, training progress
+#   vocab.json   copy of the dataset's vocab, so the model still works if the dataset is changed or deleted
+#   latest.pt    most recent weights + optimizer state (used to continue training)
+#   best.pt      weights with the lowest validation loss so far (used for generating text)
+
+import json
+import os
+import shutil
+from datetime import datetime
+
+import torch
+
+import config
+from models.transformer import Transformer
+from utils.CharTokenizer import CharTokenizer
+
+MODELS_DIR = "saved_models"
+
+
+def get_device():
+    if config.device != "auto":
+        return config.device
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def model_dir(name):
+    return os.path.join(MODELS_DIR, name)
+
+
+def model_exists(name):
+    return os.path.exists(os.path.join(model_dir(name), "info.json"))
+
+
+def path(name, filename):
+    return os.path.join(model_dir(name), filename)
+
+
+def build_model(hyperparameters, vocab_size):
+    return Transformer(
+        vocab_size,
+        hyperparameters["d_model"],
+        hyperparameters["n_heads"],
+        hyperparameters["n_layers"],
+        hyperparameters["block_size"],
+        hyperparameters["dropout"],
+    )
+
+
+def count_parameters(hyperparameters, vocab_size):
+    # Build the model on the "meta" device: shapes only, no memory used, so it's instant
+    with torch.device("meta"):
+        model = build_model(hyperparameters, vocab_size)
+    return sum(p.numel() for p in model.parameters())
+
+
+def create_model(name, dataset_info, hyperparameters, training):
+    os.makedirs(model_dir(name))
+    from utils.datasets import dataset_dir
+    shutil.copy(os.path.join(dataset_dir(dataset_info["name"]), "vocab.json"), path(name, "vocab.json"))
+
+    info = {
+        "name": name,
+        "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "dataset": dataset_info,
+        "hyperparameters": hyperparameters,
+        "parameters": count_parameters(hyperparameters, dataset_info["vocab_size"]),
+        # lr_decay_steps: the learning rate schedule ends here, even if max_steps is raised later
+        "training": {**training, "lr_decay_steps": training["max_steps"]},
+        "progress": {
+            "steps_trained": 0,
+            "best_val_loss": None,
+            "best_step": None,
+            "last_train_loss": None,
+            "last_val_loss": None,
+        },
+    }
+    save_info(info)
+    return info
+
+
+def load_info(name):
+    with open(path(name, "info.json"), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_info(info):
+    def write(p):
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(info, f, indent=2)
+    _atomic_write(path(info["name"], "info.json"), write)
+
+
+def list_models():
+    if not os.path.isdir(MODELS_DIR):
+        return []
+    return [load_info(n) for n in sorted(os.listdir(MODELS_DIR)) if model_exists(n)]
+
+
+def load_vocab(name):
+    return CharTokenizer.load(path(name, "vocab.json"))
+
+
+def has_weights(name):
+    return os.path.exists(path(name, "best.pt")) or os.path.exists(path(name, "latest.pt"))
+
+
+def _atomic_write(target, write):
+    # Write to a temp file first, then swap it in.
+    # If the program is stopped halfway through saving, the old file is still intact.
+    tmp = target + ".tmp"
+    write(tmp)
+    os.replace(tmp, target)
+
+
+def save_checkpoint(name, model, optimizer, scaler, steps_trained):
+    state = {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict(),
+        "steps_trained": steps_trained,
+    }
+    _atomic_write(path(name, "latest.pt"), lambda p: torch.save(state, p))
+
+
+def save_best(name, model):
+    _atomic_write(path(name, "best.pt"), lambda p: torch.save(model.state_dict(), p))
+
+
+def load_checkpoint(name, device):
+    return torch.load(path(name, "latest.pt"), map_location=device)
+
+
+def load_for_generation(name, device):
+    """Returns (model, tokenizer, which file was used)."""
+    info = load_info(name)
+    tokenizer = load_vocab(name)
+    model = build_model(info["hyperparameters"], tokenizer.vocab_size())
+
+    if os.path.exists(path(name, "best.pt")):
+        model.load_state_dict(torch.load(path(name, "best.pt"), map_location=device))
+        used = "best.pt"
+    else:
+        model.load_state_dict(load_checkpoint(name, device)["model"])
+        used = "latest.pt"
+
+    model.to(device)
+    model.eval()
+    return model, tokenizer, used
+
+
+def delete_model(name):
+    shutil.rmtree(model_dir(name))
+
+
+def format_params(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}K"
+
+
+def describe(info):
+    """Full details of a model as text."""
+    hp, tr, pr, ds = info["hyperparameters"], info["training"], info["progress"], info["dataset"]
+    best = f"{pr['best_val_loss']:.4f} (at step {pr['best_step']:,})" if pr["best_val_loss"] is not None else "-"
+    last = (f"train {pr['last_train_loss']:.4f} | val {pr['last_val_loss']:.4f}"
+            if pr["last_val_loss"] is not None else "-")
+    files = [f for f in ("latest.pt", "best.pt") if os.path.exists(path(info["name"], f))]
+
+    lines = [
+        f"Model: {info['name']}   (created {info['created']})",
+        f"  Parameters:      {info['parameters']:,}",
+        f"  Dataset:         {ds['name']}  ({ds['characters']:,} chars, vocab {ds['vocab_size']})",
+        f"                   files: {', '.join(ds['files'])}",
+        "  Hyperparameters: " + ", ".join(f"{k}={v}" for k, v in hp.items()),
+        "  Training:        " + ", ".join(f"{k}={v}" for k, v in tr.items()),
+        f"  Progress:        {pr['steps_trained']:,} / {tr['max_steps']:,} steps",
+        f"  Best val loss:   {best}",
+        f"  Last eval:       {last}",
+        f"  Saved files:     {', '.join(files) if files else 'none yet'}",
+    ]
+    return "\n".join(lines)

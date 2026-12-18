@@ -2,10 +2,8 @@
 .venv
 __pycache__/
 
-# Trained models (made by train.py / CheckpointToModel.py)
-model.pt
-checkpoint_*.pt
+# Trained models (each in its own folder, created from main.py)
+saved_models/
 
-# Generated data (run Combine.py, then TokenizeAndSplit.py to recreate)
-data/combined.txt
-data/data.pt
+# Built datasets (created from main.py > Manage data, from the files in data/processed)
+data/datasets/

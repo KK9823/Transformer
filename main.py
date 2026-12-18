@@ -1,50 +1,333 @@
+# The main interface: run "python main.py" and pick what to do from the menu.
+
+import os
+
 import torch
 
-from models.transformer import Transformer
-from utils.CharTokenizer import load_tokenizer
 import config
+from utils import datasets, model_store
+from utils.prompts import ask, ask_number, ask_yes_no, choose, choose_many, print_table
+from utils.training import train
 
-# Load the saved vocab (data/vocab.json) so the char -> id mapping matches training
-tokenizer = load_tokenizer()
+
+# ---------- Generate ----------
+
+def generate_text():
+    models = [m for m in model_store.list_models() if model_store.has_weights(m["name"])]
+    if not models:
+        print("No trained models yet. Train one first (option 2).")
+        return
+
+    i = choose("Pick a model", [f"{m['name']}  ({m['progress']['steps_trained']:,} steps, dataset: {m['dataset']['name']})"
+                                for m in models])
+    if i is None:
+        return
+    name = models[i]["name"]
+    device = model_store.get_device()
+    model, tokenizer, used = model_store.load_for_generation(name, device)
+    print(f"\nLoaded '{name}' ({used}) on {device}. "
+          f"temperature={config.temperature}, top_k={config.top_k} (change in config.py)")
+    print("The model continues whatever you type. Press Enter on an empty prompt to go back.\n")
+
+    while True:
+        prompt = input("Enter prompt: ")
+        if not prompt:
+            return
+
+        # The model only knows the chars it was trained on
+        unknown = sorted(set(ch for ch in prompt if ch not in tokenizer.stoi))
+        if unknown:
+            print(f"These characters aren't in the training data, please remove them: {' '.join(unknown)}")
+            continue
+
+        length = ask_number("Length of the output (characters)", config.default_length, min_value=1)
+        idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(device)
+        idx = model.generate(idx, length, temperature=config.temperature, top_k=config.top_k)
+        print("\n" + tokenizer.decode(idx[0].tolist()) + "\n")
 
 
-model = Transformer(
-    tokenizer.vocab_size(),
-    config.d_model,
-    config.n_heads,
-    config.n_layers,
-    config.block_size
-)
+# ---------- Train a new model ----------
 
-model.load_state_dict(torch.load("model.pt", map_location=config.device))
-model.eval()
-model.to(config.device)
+def ask_new_name(kind, exists):
+    while True:
+        name = ask(f"Name for the new {kind} (letters, numbers, - and _; Enter to go back)")
+        if not name:
+            return None
+        if not datasets.is_valid_name(name):
+            print("  Only letters, numbers, - and _ please (max 50 characters).")
+        elif exists(name):
+            print(f"  A {kind} called '{name}' already exists.")
+        else:
+            return name
 
-while True:
-    prompt = input("Enter prompt: ")
-    if not prompt:
-        print("The prompt can't be empty.")
-        continue
 
-    # The model only knows the chars it was trained on
-    unknown = sorted(set(ch for ch in prompt if ch not in tokenizer.stoi))
-    if unknown:
-        print(f"These characters aren't in the training data, please remove them: {' '.join(unknown)}")
-        continue
+def ask_values(defaults, help_text=None):
+    """Ask for each value in a dict, keeping its type (int or float). Enter keeps the default."""
+    values = {}
+    for key, default in defaults.items():
+        hint = f" - {help_text[key]}" if help_text and key in help_text else ""
+        cast = float if isinstance(default, float) else int
+        values[key] = ask_number(f"  {key}{hint}", default, cast=cast, min_value=0)
+    return values
 
+
+def train_new_model():
+    all_datasets = datasets.list_datasets()
+    if not all_datasets:
+        print("No datasets yet. Build one first (option 5, Manage data).")
+        return
+
+    i = choose("Which dataset should the model train on?",
+               [f"{d['name']}  ({d['characters']:,} chars, {len(d['files'])} files)" for d in all_datasets])
+    if i is None:
+        return
+    dataset_info = all_datasets[i]
+
+    name = ask_new_name("model", model_store.model_exists)
+    if name is None:
+        return
+
+    # Model size
+    presets = list(config.PRESETS.items())
+    options = []
+    for preset_name, hp in presets:
+        params = model_store.format_params(model_store.count_parameters(hp, dataset_info["vocab_size"]))
+        default = "  (default)" if preset_name == config.DEFAULT_PRESET else ""
+        options.append(f"{preset_name:<7} ~{params} params: " + ", ".join(f"{k}={v}" for k, v in hp.items()) + default)
+    options.append("custom  enter every setting yourself")
+    i = choose("Model size", options)
+    if i is None:
+        return
+    custom = i == len(presets)
+
+    if custom:
+        print("Model hyperparameters (Enter keeps the value in [brackets]):")
+        while True:
+            hp = ask_values(config.PRESETS[config.DEFAULT_PRESET], config.HYPERPARAMETER_HELP)
+            if hp["d_model"] > 0 and hp["n_heads"] > 0 and hp["d_model"] % hp["n_heads"] == 0 \
+                    and hp["block_size"] > 0 and hp["n_layers"] > 0 and hp["dropout"] < 1:
+                break
+            print("  d_model must be divisible by n_heads, sizes must be above 0 and dropout below 1. Try again.")
+        print("Training settings:")
+        while True:
+            training = ask_values(config.TRAINING)
+            if all(training[k] > 0 for k in ("batch_size", "learning_rate", "max_steps", "eval_interval", "eval_iters")):
+                break
+            print("  batch_size, learning_rate, max_steps, eval_interval and eval_iters must be above 0. Try again.")
+    else:
+        hp = dict(presets[i][1])
+        training = dict(config.TRAINING)
+        training["max_steps"] = ask_number("How many steps to train for", training["max_steps"], min_value=1)
+
+    params = model_store.count_parameters(hp, dataset_info["vocab_size"])
+    print(f"\n'{name}': {params:,} parameters, dataset '{dataset_info['name']}', {training['max_steps']:,} steps")
+    if not ask_yes_no("Create the model and start training?", default=True):
+        return
+
+    model_store.create_model(name, dataset_info, hp, training)
+    train(name)
+
+
+# ---------- Continue training ----------
+
+def continue_training():
+    models = model_store.list_models()
+    if not models:
+        print("No models yet. Train one first (option 2).")
+        return
+
+    i = choose("Which model?", [f"{m['name']}  ({m['progress']['steps_trained']:,} / {m['training']['max_steps']:,} steps)"
+                                for m in models])
+    if i is None:
+        return
+    info = models[i]
+
+    if info["progress"]["steps_trained"] >= info["training"]["max_steps"]:
+        print(f"'{info['name']}' has finished its {info['training']['max_steps']:,} steps.")
+        print("Extra steps are trained at the final (lowest) learning rate.")
+        extra = ask_number("How many extra steps? (0 to go back)", 5000, min_value=0)
+        if extra == 0:
+            return
+        info["training"]["max_steps"] += extra
+        model_store.save_info(info)
+
+    train(info["name"])
+
+
+# ---------- View / delete models ----------
+
+def view_models():
+    models = model_store.list_models()
+    if not models:
+        print("No models yet. Train one first (option 2).")
+        return
+
+    print()
+    print_table(
+        ["Name", "Dataset", "Params", "Steps", "Best val loss"],
+        [[m["name"], m["dataset"]["name"], model_store.format_params(m["parameters"]),
+          f"{m['progress']['steps_trained']:,} / {m['training']['max_steps']:,}",
+          f"{m['progress']['best_val_loss']:.4f}" if m["progress"]["best_val_loss"] is not None else "-"]
+         for m in models])
+    print()
+
+    while True:
+        i = choose("Show details for", [m["name"] for m in models])
+        if i is None:
+            return
+        print("\n" + model_store.describe(models[i]) + "\n")
+
+
+def delete_model():
+    models = model_store.list_models()
+    if not models:
+        print("No models to delete.")
+        return
+    i = choose("Delete which model?", [m["name"] for m in models])
+    if i is None:
+        return
+    name = models[i]["name"]
+    if ask_yes_no(f"Permanently delete '{name}' and all its checkpoints?", default=False):
+        model_store.delete_model(name)
+        print(f"Deleted '{name}'.")
+
+
+# ---------- Manage data ----------
+
+def clean_raw_file():
+    files = datasets.list_raw_files()
+    if not files:
+        print(f"No .txt files in {datasets.RAW_DIR}. Download a Project Gutenberg ebook (Plain Text UTF-8) and put it there.")
+        return
+    i = choose("Which file to clean?", files)
+    if i is None:
+        return
+
+    out_path = os.path.join(datasets.PROCESSED_DIR, f"{files[i][:-4]}_processed.txt")
+    if os.path.exists(out_path) and not ask_yes_no(
+            f"{out_path} already exists (and may have manual edits). Overwrite it?", default=False):
+        return
     try:
-        length = int(input("Enter length of the output (characters): "))
-    except ValueError:
-        print("Please enter a whole number.")
-        continue
-    if length < 1:
-        print("Please enter a number greater than 0.")
-        continue
+        out_path = datasets.clean_gutenberg_file(files[i])
+    except ValueError as e:
+        print(e)
+        return
+    print(f"Written to {out_path}")
+    print("Tip: open it and remove anything that isn't the story (table of contents, notes, etc.) before building a dataset.")
 
-    # idx : (1, prompt length)
-    idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(config.device)
 
-    idx = model.generate(idx, length, temperature=config.temperature, top_k=config.top_k)
+def build_dataset():
+    files = datasets.list_processed_files()
+    if not files:
+        print(f"No .txt files in {datasets.PROCESSED_DIR}. Clean a raw file first, or put your own text files there.")
+        return
 
-    output_text = tokenizer.decode(idx[0].tolist())
-    print(output_text)
+    sizes = [os.path.getsize(os.path.join(datasets.PROCESSED_DIR, f)) for f in files]
+    chosen = choose_many("Which files should be in the dataset?",
+                         [f"{f}  ({s / 1e6:.2f} MB)" for f, s in zip(files, sizes)])
+    if chosen is None:
+        return
+
+    name = ask_new_name("dataset", datasets.dataset_exists)
+    if name is None:
+        return
+
+    print("Building...")
+    info = datasets.build_dataset(name, [files[i] for i in chosen])
+    print(f"Built dataset '{name}': {info['characters']:,} characters, vocab size {info['vocab_size']}.")
+
+
+def view_datasets():
+    all_datasets = datasets.list_datasets()
+    if not all_datasets:
+        print("No datasets yet.")
+        return
+    models = model_store.list_models()
+    print()
+    print_table(
+        ["Name", "Characters", "Vocab", "Models", "Files"],
+        [[d["name"], f"{d['characters']:,}", d["vocab_size"],
+          sum(m["dataset"]["name"] == d["name"] for m in models),
+          ", ".join(f.removesuffix(".txt").removesuffix("_processed") for f in d["files"])]
+         for d in all_datasets])
+    print()
+
+
+def delete_dataset():
+    all_datasets = datasets.list_datasets()
+    if not all_datasets:
+        print("No datasets to delete.")
+        return
+    i = choose("Delete which dataset?", [d["name"] for d in all_datasets])
+    if i is None:
+        return
+    name = all_datasets[i]["name"]
+
+    users = [m["name"] for m in model_store.list_models() if m["dataset"]["name"] == name]
+    if users:
+        print(f"These models were trained on '{name}': {', '.join(users)}")
+        print("They can still generate text, but can't be trained further without it.")
+    if ask_yes_no(f"Delete dataset '{name}'? (the files in {datasets.PROCESSED_DIR} are kept)", default=False):
+        datasets.delete_dataset(name)
+        print(f"Deleted '{name}'.")
+
+
+def manage_data():
+    actions = [
+        ("Clean a Project Gutenberg file (data/raw -> data/processed)", clean_raw_file),
+        ("Build a dataset from processed files", build_dataset),
+        ("View datasets", view_datasets),
+        ("Delete a dataset", delete_dataset),
+    ]
+    while True:
+        print("\n--- Manage data ---")
+        i = choose("Choose an option", [label for label, _ in actions])
+        if i is None:
+            return
+        actions[i][1]()
+
+
+# ---------- Main menu ----------
+
+MENU = [
+    ("Generate text with a model", generate_text),
+    ("Train a new model", train_new_model),
+    ("Continue training a model", continue_training),
+    ("View models", view_models),
+    ("Manage data (clean files, build datasets)", manage_data),
+    ("Delete a model", delete_model),
+]
+
+
+def main():
+    print("Character-level Transformer")
+    print(f"Device: {model_store.get_device()}")
+    if not datasets.list_datasets():
+        print("\nFirst time? Go to 'Manage data' to build a dataset, then 'Train a new model'.")
+
+    while True:
+        print("\n=== Main menu ===")
+        for n, (label, _) in enumerate(MENU, 1):
+            print(f"  {n}. {label}")
+        print("  0. Quit")
+        choice = input("Choose an option: ").strip()
+
+        if choice == "0":
+            return
+        if not (choice.isdigit() and 1 <= int(choice) <= len(MENU)):
+            print("Please enter one of the numbers above.")
+            continue
+
+        try:
+            MENU[int(choice) - 1][1]()
+        except KeyboardInterrupt:
+            # Ctrl+C inside an option goes back to the menu (training handles it itself and saves first)
+            print("\nCancelled.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        pass
+    print("\nBye!")
