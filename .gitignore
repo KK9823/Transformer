@@ -1,6 +1,11 @@
 .idea
 .venv
-__pycache__/*
-models/__pycache__/*
+__pycache__/
+
+# Trained models (made by train.py / CheckpointToModel.py)
 model.pt
 checkpoint_*.pt
+
+# Generated data (run Combine.py, then TokenizeAndSplit.py to recreate)
+data/combined.txt
+data/data.pt

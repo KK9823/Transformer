@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 class Embeddings(nn.Module):
-    def __init__(self, vocab_size, d_model, block_size):
+    def __init__(self, vocab_size, d_model, block_size, dropout=0.0):
         super().__init__()
 
         # Convert the character ids (ints) into multidimensional (d_model dimensions) vectors
@@ -10,6 +10,8 @@ class Embeddings(nn.Module):
 
         # Give characters meanings based on their position relative to other characters
         self.position_embedding = nn.Embedding(block_size, d_model)
+
+        self.dropout = nn.Dropout(dropout)
 
 
     # Basically the "vectorization" layer
@@ -29,4 +31,4 @@ class Embeddings(nn.Module):
         # broadcast pos_emb across batch dimension
         pos_emb = pos_emb.unsqueeze(0)  # (1, block_size, d_model)
 
-        return token_emb + pos_emb
+        return self.dropout(token_emb + pos_emb)

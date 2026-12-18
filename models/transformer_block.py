@@ -1,16 +1,15 @@
-import torch
 import torch.nn as nn
 from .attention import MultiHeadAttention
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_model, n_heads, block_size):
+    def __init__(self, d_model, n_heads, dropout=0.0):
         super().__init__()
 
         # LayerNorm before attention
         self.ln1 = nn.LayerNorm(d_model)
 
         # Multi-head attention
-        self.attn = MultiHeadAttention(d_model, n_heads, block_size)
+        self.attn = MultiHeadAttention(d_model, n_heads, dropout)
 
         # LayerNorm before FFN
         self.ln2 = nn.LayerNorm(d_model)
@@ -21,7 +20,8 @@ class TransformerBlock(nn.Module):
         self.ff = nn.Sequential(
             nn.Linear(d_model, 4 * d_model),
             nn.GELU(),          # GELU activation function
-            nn.Linear(4 * d_model, d_model)
+            nn.Linear(4 * d_model, d_model),
+            nn.Dropout(dropout)
         )
 
     def forward(self, x):

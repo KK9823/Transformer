@@ -1,53 +1,50 @@
 import torch
 
 from models.transformer import Transformer
-from utils.CharTokenizer import CharTokenizer
+from utils.CharTokenizer import load_tokenizer
 import config
 
-# This reading thing every single run might be inefficient, maybe find a way to store the tokenizer later
-with open("data/combined.txt", "r", encoding="utf-8") as f:
-    text = f.read()
-
-# Tokenize the text
-tokenizer = CharTokenizer(text)
+# Load the saved vocab (data/vocab.json) so the char -> id mapping matches training
+tokenizer = load_tokenizer()
 
 
 model = Transformer(
-    config.vocab_size,
+    tokenizer.vocab_size(),
     config.d_model,
     config.n_heads,
     config.n_layers,
     config.block_size
 )
 
-model.load_state_dict(torch.load("model.pt"))
+model.load_state_dict(torch.load("model.pt", map_location=config.device))
 model.eval()
 model.to(config.device)
 
 while True:
     prompt = input("Enter prompt: ")
-    length = int(input("Enter length of the output (characters): "))
+    if not prompt:
+        print("The prompt can't be empty.")
+        continue
+
+    # The model only knows the chars it was trained on
+    unknown = sorted(set(ch for ch in prompt if ch not in tokenizer.stoi))
+    if unknown:
+        print(f"These characters aren't in the training data, please remove them: {' '.join(unknown)}")
+        continue
+
+    try:
+        length = int(input("Enter length of the output (characters): "))
+    except ValueError:
+        print("Please enter a whole number.")
+        continue
+    if length < 1:
+        print("Please enter a number greater than 0.")
+        continue
+
     # idx : (1, prompt length)
-    idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to("cuda")
+    idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(config.device)
 
-    for _ in range(length):  # generate 200 characters
-        # If sequence is longer than block_size, crop it
-        idx_cond = idx[:, -config.block_size:]
-
-        # Forward pass
-        logits = model(idx_cond)
-
-        # Get logits for the last position
-        next_logits = logits[:, -1, :]  # (1, vocab_size)
-
-        # Convert to probabilities
-        probs = torch.softmax(next_logits, dim=-1)
-
-        # Sample from the distribution
-        next_token = torch.multinomial(probs, num_samples=1)
-
-        # Append to sequence
-        idx = torch.cat([idx, next_token], dim=1)
+    idx = model.generate(idx, length, temperature=config.temperature, top_k=config.top_k)
 
     output_text = tokenizer.decode(idx[0].tolist())
     print(output_text)

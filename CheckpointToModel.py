@@ -3,11 +3,11 @@
 
 import torch
 from models.transformer import Transformer
-from utils.CharTokenizer import CharTokenizer
+from utils.CharTokenizer import load_tokenizer
 import config
 
 model = Transformer(
-    config.vocab_size,
+    load_tokenizer().vocab_size(),
     config.d_model,
     config.n_heads,
     config.n_layers,

@@ -1,80 +1,47 @@
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from math import sqrt
-
-class Head(nn.Module):
-    def __init__(self, d_model, d_head, block_size):
-        super().__init__()
-        self.d_head = d_head
-
-        # Learned linear projections
-        self.W_Q = nn.Linear(d_model, d_head, bias=False)
-        self.W_K = nn.Linear(d_model, d_head, bias=False)
-        self.W_V = nn.Linear(d_model, d_head, bias=False)
-
-        # Causal mask (lower triangular)
-        self.register_buffer(
-            "mask",
-            torch.tril(torch.ones(block_size, block_size))
-        )
-
-    def forward(self, x):
-        # x: (batch, block, d_model)
-
-        Q = self.W_Q(x)  # (batch, block, d_head)
-        K = self.W_K(x)  # (batch, block, d_head)
-        V = self.W_V(x)  # (batch, block, d_head)
-
-        # Compute raw scores: Q @ K^T
-        # Q: (B, T, d_head)
-        # K: (B, T, d_head)
-        # scores: (B, T, T)
-        scores = Q @ K.transpose(-2, -1)
-
-        # Scale by sqrt(d_head)
-        scores = scores / sqrt(self.d_head)
-
-        # Apply causal mask
-        # mask: (T, T) → broadcast to (B, T, T)
-        seq_len = x.size(1)
-        mask = torch.tril(torch.ones(seq_len, seq_len, device=x.device))
-        scores = scores.masked_fill(mask == 0, float('-inf'))
-
-        # Softmax → attention weights
-        weights = F.softmax(scores, dim=-1)
-
-        # Weighted sum of V
-        out = weights @ V  # (B, T, d_head)
-
-        return out
 
 
-# MultiHead (Wraps Head)
+# Causal multi-head self-attention
+# All heads are computed at once: one Linear layer makes Q, K and V for every head,
+# then the tensors are reshaped so each head is its own "batch" dimension.
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_model, n_heads, block_size):
+    def __init__(self, d_model, n_heads, dropout=0.0):
         super().__init__()
-        d_head = d_model // n_heads
+        assert d_model % n_heads == 0, "d_model must be divisible by n_heads"
+        self.n_heads = n_heads
+        self.dropout_p = dropout
 
-        self.heads = nn.ModuleList([
-            Head(d_model, d_head, block_size)
-            for _ in range(n_heads)
-        ])
+        # Learned projections for Q, K and V of all heads, fused into one layer
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
 
         # Final linear projection
         self.W_O = nn.Linear(d_model, d_model)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
-        # Run all heads
-        head_outputs = [h(x) for h in self.heads]
+        # x: (B, T, d_model)
+        B, T, C = x.shape
+        d_head = C // self.n_heads
 
-        # Concatenate along the last dimension
-        # Each head: (B, T, d_head)
-        # After concat: (B, T, n_heads * d_head = d_model)
-        out = torch.cat(head_outputs, dim=-1)
+        # Make Q, K, V: each (B, T, d_model)
+        Q, K, V = self.qkv(x).split(C, dim=-1)
+
+        # Split into heads: (B, T, d_model) -> (B, n_heads, T, d_head)
+        Q = Q.view(B, T, self.n_heads, d_head).transpose(1, 2)
+        K = K.view(B, T, self.n_heads, d_head).transpose(1, 2)
+        V = V.view(B, T, self.n_heads, d_head).transpose(1, 2)
+
+        # softmax(Q @ K^T / sqrt(d_head) + causal mask) @ V, with dropout on the attention weights
+        # is_causal=True means each position can only attend to itself and earlier positions
+        out = F.scaled_dot_product_attention(
+            Q, K, V,
+            dropout_p=self.dropout_p if self.training else 0.0,
+            is_causal=True
+        )  # (B, n_heads, T, d_head)
+
+        # Concatenate heads back together: (B, n_heads, T, d_head) -> (B, T, d_model)
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
 
         # Final projection
-        out = self.W_O(out)
-
-        return out
-
+        return self.dropout(self.W_O(out))
