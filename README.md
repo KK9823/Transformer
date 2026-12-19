@@ -18,11 +18,12 @@ How to use
   - In any menu, press Enter on an empty answer to go back. Ctrl+C cancels what you are doing (or quits from the main menu)
 - Main menu options
   1. Generate text with a model: pick a trained model, then type a prompt that the model will continue (Ex: "Once upon a time", "I woke up and found", etc.) and how many characters to generate
-  2. Train a new model: pick a dataset, give the model a name, pick a size and start training
-  3. Continue training a model: carry on from where a model stopped, or train a finished model for extra steps
-  4. View models: a table of all your models, and the full details (dataset, hyperparameters, training progress) of each one
-  5. Manage data: clean Project Gutenberg files and build/view/delete datasets
-  6. Delete a model
+  2. Chat with a model: talk to a character in a story (see "Chat mode" below)
+  3. Train a new model: pick a dataset, give the model a name, pick a size and start training
+  4. Continue training a model: carry on from where a model stopped, or train a finished model for extra steps
+  5. View models: a table of all your models, and the full details (dataset, hyperparameters, training progress) of each one
+  6. Manage data: clean Project Gutenberg files and build/view/delete datasets
+  7. Delete a model
 
 First time setup
 - Datasets and trained models aren't stored in git, so you have to build a dataset first
@@ -56,6 +57,17 @@ How do I change the training data?
   - You can have as many datasets as you want, and pick one each time you create a model
   - It asks whether to clean up punctuation (recommended): curly quotes and long dashes (“ ” ‘ ’ – — …) become the plain keyboard versions (" ' - ...), invisible characters are removed, and garbled characters like â€™ are fixed. Otherwise the model has to learn two versions of every quote. Your files in data/processed aren't changed
   - Big files (like TinyStories, ~1.9 GB) work too. Building is done in pieces and training reads the data from disk as needed, so they don't have to fit in RAM. Building TinyStories takes about 2 minutes
+
+Chat mode
+- The model only knows how to continue stories, so a chat is written as a story where two characters talk. Your messages become one character's lines and the model writes the other character's replies:
+    Tom and Lily were best friends. One day, they were playing in the park.
+    Tom asked, "Do you want to play?"
+    Lily said, "   <- the model continues from here, and its reply ends at the closing quote
+- When you start a chat you pick both characters' names and the opening line (Enter keeps the defaults from config.py)
+- Commands while chatting: /story shows the story text the model sees, /retry gets a new reply to your last message, /reset starts over, Enter on an empty message goes back to the menu
+- It works best with a model trained on stories with lots of dialogue, like TinyStories
+- The model only sees its last block_size characters, so with block_size 128 it forgets everything except the last line or two. For chatting, create a model with "custom" size and a bigger block_size (e.g. 512)
+- It is still a story model: it answers like a character in a children's story, not like an assistant. It doesn't know facts and doesn't follow instructions
 
 Stories and <|endoftext|>
 - "<|endoftext|>" marks the end of a story (TinyStories uses it between every story). It is turned into one special end-of-story token instead of 13 separate characters

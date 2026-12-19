@@ -6,6 +6,7 @@ import torch
 
 import config
 from utils import datasets, model_store
+from utils.chat import Conversation, clean_message, generate_reply
 from utils.prompts import ask, ask_number, ask_yes_no, choose, choose_many, print_table
 from utils.training import train
 
@@ -15,7 +16,7 @@ from utils.training import train
 def generate_text():
     models = [m for m in model_store.list_models() if model_store.has_weights(m["name"])]
     if not models:
-        print("No trained models yet. Train one first (option 2).")
+        print("No trained models yet. Train one first ('Train a new model').")
         return
 
     i = choose("Pick a model", [f"{m['name']}  ({m['progress']['steps_trained']:,} steps, dataset: {m['dataset']['name']})"
@@ -53,6 +54,84 @@ def generate_text():
             print("\n" + tokenizer.decode(ids) + "\n")
 
 
+# ---------- Chat ----------
+
+CHAT_HELP = "Commands: /story shows the story the model sees, /retry gets a new reply, /reset starts over, Enter quits"
+
+
+def ask_known(prompt, default, tokenizer):
+    """Ask for text that only uses chars the model knows."""
+    while True:
+        text = clean_message(ask(prompt, default))
+        unknown = tokenizer.unknown_chars(text)
+        if not text:
+            print("  It can't be empty.")
+        elif unknown:
+            print(f"  The model doesn't know these characters: {' '.join(unknown)}")
+        else:
+            return text
+
+
+def chat():
+    models = [m for m in model_store.list_models() if model_store.has_weights(m["name"])]
+    if not models:
+        print("No trained models yet. Train one first ('Train a new model').")
+        return
+
+    print("Chat works best with a model trained on stories with lots of dialogue (like TinyStories).")
+    i = choose("Pick a model", [f"{m['name']}  (dataset: {m['dataset']['name']})" for m in models])
+    if i is None:
+        return
+    name = models[i]["name"]
+    device = model_store.get_device()
+    model, tokenizer, used = model_store.load_for_generation(name, device)
+    if '"' not in tokenizer.stoi:
+        print("This model's training data has no \" quotes, so it can't write dialogue.")
+        return
+
+    print("\nSet up the story (Enter keeps the value in [brackets]):")
+    user_name = ask_known("  Your character's name", config.chat_user_name, tokenizer)
+    bot_name = ask_known("  The model's character's name", config.chat_bot_name, tokenizer)
+    opening = ask_known("  Opening line", config.chat_opening.format(user=user_name, bot=bot_name), tokenizer)
+    conversation = Conversation(user_name, bot_name, opening)
+
+    print(f"\nLoaded '{name}' ({used}) on {device}. It remembers about the last {model.block_size} characters.")
+    print(CHAT_HELP + "\n")
+
+    while True:
+        message = input(f"{user_name}: ").strip()
+        if not message:
+            return
+        command = message.lower()
+
+        if command == "/story":
+            print("\n" + conversation.story() + "\n")
+            continue
+        if command == "/reset":
+            conversation.turns.clear()
+            print("Started over.\n")
+            continue
+        if command == "/retry":
+            if not conversation.turns or conversation.turns[-1][0] != bot_name:
+                print("Nothing to retry yet.")
+                continue
+            conversation.turns.pop()
+        elif command.startswith("/"):
+            print(CHAT_HELP)
+            continue
+        else:
+            message = clean_message(message)
+            unknown = tokenizer.unknown_chars(message)
+            if unknown:
+                print(f"The model doesn't know these characters, please remove them: {' '.join(unknown)}")
+                continue
+            conversation.turns.append((user_name, message))
+
+        reply = generate_reply(model, tokenizer, conversation, device)
+        conversation.turns.append((bot_name, reply))
+        print(f"{bot_name}: {reply}")
+
+
 # ---------- Train a new model ----------
 
 def ask_new_name(kind, exists):
@@ -81,7 +160,7 @@ def ask_values(defaults, help_text=None):
 def train_new_model():
     all_datasets = datasets.list_datasets()
     if not all_datasets:
-        print("No datasets yet. Build one first (option 5, Manage data).")
+        print("No datasets yet. Build one first ('Manage data').")
         return
 
     i = choose("Which dataset should the model train on?",
@@ -140,7 +219,7 @@ def train_new_model():
 def continue_training():
     models = model_store.list_models()
     if not models:
-        print("No models yet. Train one first (option 2).")
+        print("No models yet. Train one first ('Train a new model').")
         return
 
     i = choose("Which model?", [f"{m['name']}  ({m['progress']['steps_trained']:,} / {m['training']['max_steps']:,} steps)"
@@ -166,7 +245,7 @@ def continue_training():
 def view_models():
     models = model_store.list_models()
     if not models:
-        print("No models yet. Train one first (option 2).")
+        print("No models yet. Train one first ('Train a new model').")
         return
 
     print()
@@ -302,6 +381,7 @@ def manage_data():
 
 MENU = [
     ("Generate text with a model", generate_text),
+    ("Chat with a model", chat),
     ("Train a new model", train_new_model),
     ("Continue training a model", continue_training),
     ("View models", view_models),

@@ -38,6 +38,12 @@ temperature = 0.8               # < 1 = more predictable output, > 1 = more rand
 top_k = None                    # e.g. 20 to only sample from the 20 most likely chars, None to disable
 default_length = 300            # Default amount of characters to generate
 
+# Chat mode (defaults, you can change them each time you start a chat)
+chat_user_name = "Tom"          # your character
+chat_bot_name = "Lily"          # the model's character
+chat_opening = "{user} and {bot} were best friends. One day, they were playing in the park."
+chat_max_reply = 200            # Longest reply in characters
+
 # "auto" picks an Nvidia GPU ("cuda"), then Apple Silicon ("mps"), then "cpu".
 # You can also set one of those directly.
 device = "auto"

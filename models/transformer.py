@@ -75,8 +75,12 @@ class Transformer(nn.Module):
         Appends up to `length` sampled tokens and returns the whole sequence.
         temperature < 1 makes the output more predictable, > 1 more random.
         top_k: if set, only sample from the k most likely next chars.
-        stop_token: if set, stop early once this token is generated (e.g. the end-of-story token).
+        stop_token: a token id (or list of ids). If set, stop early once one of them is generated
+                    (e.g. the end-of-story token).
         """
+        if stop_token is not None:
+            stop_token = torch.tensor(stop_token if isinstance(stop_token, (list, tuple)) else [stop_token],
+                                      device=idx.device)
         for _ in range(length):
             # If sequence is longer than block_size, crop it
             idx_cond = idx[:, -self.block_size:]
@@ -96,7 +100,7 @@ class Transformer(nn.Module):
             # Append to sequence
             idx = torch.cat([idx, next_token], dim=1)
 
-            if stop_token is not None and (next_token == stop_token).all():
+            if stop_token is not None and torch.isin(next_token, stop_token).all():
                 break
 
         return idx
