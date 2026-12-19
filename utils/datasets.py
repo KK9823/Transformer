@@ -2,11 +2,13 @@
 #   data/raw/          ebooks downloaded from Project Gutenberg
 #   data/processed/    cleaned text files (only the text that should be trained on)
 #   data/datasets/     named datasets built from processed files, each in its own folder:
-#       text.txt       all chosen files combined
-#       data.pt        the text as token ids
+#       data.bin       the text as token ids (raw bytes, read with memory mapping so big datasets don't fill RAM)
+#       boundaries.pt  positions where each story/file ends (just after its end-of-story token)
 #       vocab.json     the chars in the text (char -> id mapping)
 #       info.json      which files it was built from, size, etc.
+# Files are joined with an end-of-story token (<|endoftext|>) between them.
 
+import ctypes
 import json
 import os
 import re
@@ -15,7 +17,53 @@ from datetime import datetime
 
 import torch
 
-from utils.CharTokenizer import CharTokenizer
+from utils.CharTokenizer import CharTokenizer, EOT_CHAR, prepare_text, codepoints
+
+PIECE_SIZE = 16 * 2**20  # big files are read about 16 MB at a time
+
+
+# ---------- Punctuation cleanup ----------
+# Text often mixes "fancy" punctuation (curly quotes, long dashes) with the plain keyboard versions.
+# The model would have to learn both, so everything is turned into the plain ASCII version.
+# Letters with accents (é, ñ, ...) are kept.
+
+PUNCTUATION = {
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u00ab": '"', "\u00bb": '"',   # “ ” „ « »
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u00b4": "'", "\u2032": "'",   # ‘ ’ ‚ ´ ′
+    "\u2013": "-", "\u2014": "-", "\u2015": "-", "\u2012": "-", "\u2212": "-",   # – — ― ‒ −
+    "\u2026": "...",                                                               # …
+    "\u00a0": " ", "\u2009": " ", "\u200a": " ", "\u2002": " ", "\u2003": " ",   # unusual spaces
+    "\u200b": "", "\u200c": "", "\u200d": "", "\ufeff": "", "\u00ad": "",        # invisible characters
+    "\u200e": "", "\u202a": "", "\ufe0f": "",
+    "\u2010": "-", "\u2011": "-", "\u2005": " ", "\u3000": " ",                    # more hyphens and spaces
+    "\u2028": "\n", "\u2029": "\n",                                               # line/paragraph separators
+    "\ufb01": "fi", "\ufb02": "fl", "\uff0c": ",",                                # ligatures, full-width comma
+    # Windows-1252 quotes/dashes that were read as the wrong encoding (Latin-1)
+    "\u0091": "'", "\u0092": "'", "\u0093": '"', "\u0094": '"', "\u0096": "-", "\u0097": "-", "\u0085": "...",
+}
+# "Mojibake": punctuation that was saved as UTF-8 but read back with the wrong encoding (Windows-1252),
+# e.g. ’ turns into â€™. Built from the punctuation above, plus the case where the last byte got lost.
+MOJIBAKE = {}
+for _ch in [c for c in PUNCTUATION if len(c.encode("utf-8")) > 1]:
+    try:
+        MOJIBAKE[_ch.encode("utf-8").decode("cp1252")] = _ch
+    except UnicodeDecodeError:
+        pass  # this char can't turn into mojibake this way
+MOJIBAKE["\u00e2\u20ac\u009d"] = "\u201d"  # ” (its last byte isn't a Windows-1252 character)
+MOJIBAKE["\u00e2\u20ac"] = "\u201d"         # a mojibake ” that lost its last byte
+
+
+def clean_punctuation(text):
+    if text.isascii():  # instant check, nothing to clean in plain ASCII text
+        return text
+    # Longest patterns first, so â€™ is fixed before the shorter â€
+    for bad in sorted(MOJIBAKE, key=len, reverse=True):
+        if bad in text:
+            text = text.replace(bad, MOJIBAKE[bad])
+    for bad, good in PUNCTUATION.items():
+        if bad in text:
+            text = text.replace(bad, good)
+    return text
 
 RAW_DIR = "data/raw"
 PROCESSED_DIR = "data/processed"
@@ -71,36 +119,94 @@ def dataset_exists(name):
     return os.path.exists(os.path.join(dataset_dir(name), "info.json"))
 
 
-def build_dataset(name, files):
-    """Combine the chosen processed files into a new dataset and tokenize it."""
-    texts = []
+def _text_pieces(files, clean):
+    """Yield the combined text of all files piece by piece (prepared, so <|endoftext|> is one char).
+    An end-of-story token is added after each file unless it already ends with one.
+    clean: also run clean_punctuation on the text."""
     for filename in files:
+        last = ""
         with open(os.path.join(PROCESSED_DIR, filename), "r", encoding="utf-8") as f:
-            texts.append(f.read())
-    text = "\n\n".join(texts) + "\n\n"
+            while True:
+                lines = f.readlines(PIECE_SIZE)  # whole lines only, so <|endoftext|> is never cut in half
+                if not lines:
+                    break
+                if clean:
+                    # Line by line: most lines are plain ASCII and are skipped instantly
+                    lines = [clean_punctuation(line) for line in lines]
+                last = prepare_text("".join(lines))
+                yield last
+        if not last:
+            continue
+        newline = "" if last.endswith("\n") else "\n"
+        yield newline if last.rstrip().endswith(EOT_CHAR) else newline + EOT_CHAR + "\n"
 
-    tokenizer = CharTokenizer(text)
+
+def build_dataset(name, files, clean=True, progress=print):
+    """Combine the chosen processed files into a new dataset (see _build_dataset).
+    If the build is stopped or fails, its half-written temporary folder is removed."""
+    try:
+        return _build_dataset(name, files, clean, progress)
+    except BaseException:
+        shutil.rmtree(dataset_dir(name) + ".building", ignore_errors=True)
+        raise
+
+
+def _build_dataset(name, files, clean, progress):
+    """Combine the chosen processed files into a new dataset and tokenize it.
+    Works in pieces, so even multi-GB files don't need to fit in memory.
+    clean: turn fancy punctuation into plain ASCII (see clean_punctuation). The files themselves aren't changed."""
+    # Pass 1: find every char used and the total length
+    seen = set()
+    length = 0
+    for piece in _text_pieces(files, clean):
+        seen.update(torch.unique(codepoints(piece)).tolist())
+        length += len(piece)
+        progress(f"  scanning... {length / 1e6:,.0f}M chars", end="\r")
+    progress("")
+    tokenizer = CharTokenizer(chars=sorted(chr(c) for c in seen))
+
     # Store the ids in the smallest type that fits (uint8 holds up to 256 different chars)
     # get_batch converts them back to long for the model
     dtype = torch.uint8 if tokenizer.vocab_size() <= 256 else torch.int16
-    data = torch.tensor(tokenizer.encode(text), dtype=dtype)
 
-    folder = dataset_dir(name)
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, "text.txt"), "w", encoding="utf-8") as f:
-        f.write(text)
-    torch.save(data, os.path.join(folder, "data.pt"))
+    # Build in a temporary folder that is only renamed at the end,
+    # so a build that is stopped halfway doesn't leave a broken dataset behind
+    folder = dataset_dir(name) + ".building"
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+
+    # Pass 2: encode and write the ids straight to data.bin, and note where each story ends
+    boundaries = []
+    offset = 0
+    with open(os.path.join(folder, "data.bin"), "wb") as f:
+        for piece in _text_pieces(files, clean):
+            ids = tokenizer.encode_tensor(piece, dtype)
+            f.write(ctypes.string_at(ids.data_ptr(), ids.numel() * ids.element_size()))
+            if tokenizer.eot_id is not None:
+                boundaries.append(torch.nonzero(ids == tokenizer.eot_id).flatten() + offset + 1)
+            offset += len(ids)
+            progress(f"  encoding... {offset / length:.0%}", end="\r")
+    progress("")
+
+    boundaries = torch.cat(boundaries) if boundaries else torch.zeros(0, dtype=torch.int64)
+    torch.save(boundaries, os.path.join(folder, "boundaries.pt"))
     tokenizer.save(os.path.join(folder, "vocab.json"))
 
     info = {
         "name": name,
         "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "files": list(files),
-        "characters": len(text),
+        "characters": length,
+        "stories": len(boundaries),
         "vocab_size": tokenizer.vocab_size(),
+        "punctuation_cleaned": clean,
+        "dtype": "uint8" if dtype == torch.uint8 else "int16",
     }
     with open(os.path.join(folder, "info.json"), "w", encoding="utf-8") as f:
         json.dump(info, f, indent=2)
+    if os.path.isdir(dataset_dir(name)) and not dataset_exists(name):
+        shutil.rmtree(dataset_dir(name))  # leftovers of a broken dataset (no info.json) with this name
+    os.rename(folder, dataset_dir(name))
     return info
 
 
@@ -112,11 +218,25 @@ def load_dataset_info(name):
 def list_datasets():
     if not os.path.isdir(DATASETS_DIR):
         return []
-    return [load_dataset_info(n) for n in sorted(os.listdir(DATASETS_DIR)) if dataset_exists(n)]
+    return [load_dataset_info(n) for n in sorted(os.listdir(DATASETS_DIR))
+            if dataset_exists(n) and not n.endswith(".building")]
 
 
 def load_dataset_data(name):
-    return torch.load(os.path.join(dataset_dir(name), "data.pt"))
+    """The token ids as a tensor. It is memory mapped: read from disk as needed instead of loaded into RAM."""
+    folder = dataset_dir(name)
+    info = load_dataset_info(name)
+    if os.path.exists(os.path.join(folder, "data.bin")):
+        dtype = torch.uint8 if info["dtype"] == "uint8" else torch.int16
+        return torch.from_file(os.path.join(folder, "data.bin"), shared=False, size=info["characters"], dtype=dtype)
+    # Datasets built before data.bin was used
+    return torch.load(os.path.join(folder, "data.pt"), mmap=True)
+
+
+def load_dataset_boundaries(name):
+    """Positions where stories end, or None for older datasets without them."""
+    path = os.path.join(dataset_dir(name), "boundaries.pt")
+    return torch.load(path) if os.path.exists(path) else None
 
 
 def load_dataset_vocab(name):

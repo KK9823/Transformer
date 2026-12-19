@@ -7,3 +7,6 @@ saved_models/
 
 # Built datasets (created from main.py > Manage data, from the files in data/processed)
 data/datasets/
+
+# Big downloaded text files (GitHub rejects files over 100 MB)
+data/processed/TinyStories*.txt

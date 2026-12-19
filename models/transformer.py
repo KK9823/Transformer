@@ -69,12 +69,13 @@ class Transformer(nn.Module):
         return logits
 
     @torch.no_grad()  # no gradients needed when generating, saves memory and time
-    def generate(self, idx, length, temperature=1.0, top_k=None):
+    def generate(self, idx, length, temperature=1.0, top_k=None, stop_token=None):
         """
         idx: (batch, prompt length) — the prompt as token IDs
-        Appends `length` sampled tokens and returns the whole sequence.
+        Appends up to `length` sampled tokens and returns the whole sequence.
         temperature < 1 makes the output more predictable, > 1 more random.
         top_k: if set, only sample from the k most likely next chars.
+        stop_token: if set, stop early once this token is generated (e.g. the end-of-story token).
         """
         for _ in range(length):
             # If sequence is longer than block_size, crop it
@@ -94,5 +95,8 @@ class Transformer(nn.Module):
 
             # Append to sequence
             idx = torch.cat([idx, next_token], dim=1)
+
+            if stop_token is not None and (next_token == stop_token).all():
+                break
 
         return idx

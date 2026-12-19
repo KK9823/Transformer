@@ -52,8 +52,17 @@ How do I change the training data?
   - Most books still have a table of contents and stuff after the start (or before the end too). Open the file in data/processed and remove those lines manually
 - Otherwise, clean the file yourself so that it only contains the text that should be used to train, and put it into data/processed
 - Then choose "Manage data" > "Build a dataset from processed files", pick which files to include and name the dataset
-  - Each dataset is saved in data/datasets/<name>/ (text.txt, data.pt, vocab.json, info.json)
+  - Each dataset is saved in data/datasets/<name>/ (data.bin, boundaries.pt, vocab.json, info.json)
   - You can have as many datasets as you want, and pick one each time you create a model
+  - It asks whether to clean up punctuation (recommended): curly quotes and long dashes (“ ” ‘ ’ – — …) become the plain keyboard versions (" ' - ...), invisible characters are removed, and garbled characters like â€™ are fixed. Otherwise the model has to learn two versions of every quote. Your files in data/processed aren't changed
+  - Big files (like TinyStories, ~1.9 GB) work too. Building is done in pieces and training reads the data from disk as needed, so they don't have to fit in RAM. Building TinyStories takes about 2 minutes
+
+Stories and <|endoftext|>
+- "<|endoftext|>" marks the end of a story (TinyStories uses it between every story). It is turned into one special end-of-story token instead of 13 separate characters
+- When files are combined into a dataset, an end-of-story token is also put between files
+- The data is split into training (90%) and validation (10%) in chunks of whole stories, so a story is never split between the two. Long texts without any <|endoftext|> inside (like a whole book) are cut into ~10,000 character chunks instead
+- Training windows can run from the end of one story into the next one (with the end-of-story token between them), so the model learns how stories end and new ones start
+- When generating, the model stops by itself if it ends the story (it prints "[The model ended the story here]"). You can also type <|endoftext|> in a prompt to start a fresh story
 
 Project layout
 - main.py: the menu
@@ -70,3 +79,4 @@ Credits:
   - Moby Dick; Or, The Whale by Herman Melville
   - The Odyssey by Homer
   - A Room with a View by E. M. Forster
+- TinyStories dataset by Ronen Eldan and Yuanzhi Li ("TinyStories: How Small Can Language Models Be and Still Speak Coherent English?", 2023)

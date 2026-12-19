@@ -35,15 +35,22 @@ def generate_text():
             return
 
         # The model only knows the chars it was trained on
-        unknown = sorted(set(ch for ch in prompt if ch not in tokenizer.stoi))
+        unknown = tokenizer.unknown_chars(prompt)
         if unknown:
             print(f"These characters aren't in the training data, please remove them: {' '.join(unknown)}")
             continue
 
         length = ask_number("Length of the output (characters)", config.default_length, min_value=1)
         idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(device)
-        idx = model.generate(idx, length, temperature=config.temperature, top_k=config.top_k)
-        print("\n" + tokenizer.decode(idx[0].tolist()) + "\n")
+        idx = model.generate(idx, length, temperature=config.temperature, top_k=config.top_k,
+                             stop_token=tokenizer.eot_id)
+        ids = idx[0].tolist()
+
+        # Stop at the end-of-story token if the model finished the story
+        if tokenizer.eot_id is not None and ids[-1] == tokenizer.eot_id:
+            print("\n" + tokenizer.decode(ids[:-1]).rstrip() + "\n[The model ended the story here]\n")
+        else:
+            print("\n" + tokenizer.decode(ids) + "\n")
 
 
 # ---------- Train a new model ----------
@@ -232,9 +239,13 @@ def build_dataset():
     if name is None:
         return
 
-    print("Building...")
-    info = datasets.build_dataset(name, [files[i] for i in chosen])
-    print(f"Built dataset '{name}': {info['characters']:,} characters, vocab size {info['vocab_size']}.")
+    clean = ask_yes_no("Clean up punctuation? (curly quotes and long dashes become plain \" ' -, "
+                       "garbled characters like \u00e2\u20ac\u2122 are fixed; your files aren't changed)", default=True)
+
+    print("Building (big files can take a few minutes)...")
+    info = datasets.build_dataset(name, [files[i] for i in chosen], clean=clean)
+    print(f"Built dataset '{name}': {info['characters']:,} characters, {info['stories']:,} stories/files, "
+          f"vocab size {info['vocab_size']}.")
 
 
 def view_datasets():
@@ -245,8 +256,8 @@ def view_datasets():
     models = model_store.list_models()
     print()
     print_table(
-        ["Name", "Characters", "Vocab", "Models", "Files"],
-        [[d["name"], f"{d['characters']:,}", d["vocab_size"],
+        ["Name", "Characters", "Stories", "Vocab", "Models", "Files"],
+        [[d["name"], f"{d['characters']:,}", f"{d['stories']:,}" if "stories" in d else "-", d["vocab_size"],
           sum(m["dataset"]["name"] == d["name"] for m in models),
           ", ".join(f.removesuffix(".txt").removesuffix("_processed") for f in d["files"])]
          for d in all_datasets])

@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 import config
 from utils import model_store
-from utils.datasets import dataset_exists, load_dataset_data, load_dataset_vocab
+from utils.datasets import dataset_exists, load_dataset_boundaries, load_dataset_data, load_dataset_vocab
 from utils.GetBatch import get_batch, split_positions
 
 
@@ -66,9 +66,13 @@ def train(name):
         start_step = checkpoint["steps_trained"]
 
     # Separate the data into training and evaluation
-    # The text is split into chunks so that no validation text ever appears in a training window
+    # The text is split into chunks of whole stories so that no story is split between training and
+    # validation, and no validation text ever appears in a training window
     # (the split is seeded, so it is the same every time, including when resuming)
-    train_positions, val_positions = split_positions(len(data), hp["block_size"])
+    train_positions, val_positions = split_positions(len(data), hp["block_size"], load_dataset_boundaries(dataset_name))
+    if len(train_positions) == 0 or len(val_positions) == 0:
+        print("The dataset is too small to split into training and validation for this block_size.")
+        return
 
     # Average the loss over eval_iters batches (one batch is too noisy to compare)
     @torch.no_grad()
