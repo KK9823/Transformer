@@ -25,10 +25,16 @@ How to use
   6. Manage data: clean Project Gutenberg files and build/view/delete datasets
   7. Delete a model
 
+Installing
+- pip install -r requirements.txt (PyTorch, Gradio for the GUI, pandas)
+- For an Nvidia GPU, install the CUDA version of PyTorch from pytorch.org first, pip installs the CPU-only version by default
+
 Graphical interface (GUI)
-- Run "python gui.py" and it opens in your browser (needs Gradio: "pip install gradio")
+- Run "python gui.py" and it opens in your browser
 - It can do everything the menu can, in 5 tabs: Generate, Chat, Train, Models and Data. Both use the same saved models and datasets
 - Temperature, top k and length are sliders (the defaults come from config.py)
+- The Data tab can also upload .txt files into data/raw or data/processed
+- The Models tab shows a chart of each model's train and val loss over its whole training
 - Training runs in the background with a live log and loss chart, so you can generate or chat while a model trains. "Stop and save" works like Ctrl+C. Only one model can train at a time
 - Ctrl+C in the terminal closes the GUI (a running training is saved first)
 
@@ -48,14 +54,14 @@ Training
 
 How models are stored
 - Each model has its own folder: saved_models/<name>/
-  - info.json: the hyperparameters, training settings, the dataset it was trained on (and which files were in it) and training progress (steps, best val loss)
+  - info.json: the hyperparameters, training settings, the dataset it was trained on (and which files were in it) and training progress (steps, best val loss) and the loss history (train and val loss at every evaluation, used for the charts in the GUI)
   - vocab.json: the characters the model knows (a copy from the dataset, so the model still works if the dataset is changed or deleted)
   - latest.pt: the most recent weights and optimizer state, used to continue training
   - best.pt: the weights with the lowest val loss so far, used for generating text. Because of this, overfitting late in training can't ruin your model
 - A model can only continue training on the dataset it was created with. If that dataset is deleted (or rebuilt with different characters) the model can still generate text but can't be trained further
 
 How do I change the training data?
-- If you are getting ebooks from project gutenberg, download the "Plain Text UTF-8" version and put it into data/raw
+- If you are getting ebooks from project gutenberg, download the "Plain Text UTF-8" version and put it into data/raw (or upload it in the GUI's Data tab)
   - Then in main.py choose "Manage data" > "Clean a Project Gutenberg file". It keeps only the book text and writes it to data/processed
   - Most books still have a table of contents and stuff after the start (or before the end too). Open the file in data/processed and remove those lines manually
 - Otherwise, clean the file yourself so that it only contains the text that should be used to train, and put it into data/processed

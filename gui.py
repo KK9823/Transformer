@@ -2,7 +2,9 @@
 # It can do everything the terminal menu (main.py) can, and both use the same saved models and datasets.
 # Training runs in the background, so you can generate text or chat while a model trains.
 
+import codecs
 import os
+import shutil
 import threading
 import traceback
 from collections import deque
@@ -134,7 +136,7 @@ class TrainingRun:
         with self.lock:
             self.name = name
             self.lines.clear()
-            self.evals = []
+            self.evals = [tuple(h) for h in info.get("history", [])]  # earlier runs of this model
             self.step = info["progress"]["steps_trained"]
             self.max_steps = info["training"]["max_steps"]
             self.stop_event.clear()
@@ -201,6 +203,12 @@ class TrainingRun:
 trainer = TrainingRun()
 
 
+def loss_frame(history):
+    """[(step, train loss, val loss), ...] as a table the line chart can draw (one line per split)."""
+    rows = [r for s, t, v in history for r in ((s, t, "train"), (s, v, "val"))]
+    return pd.DataFrame(rows, columns=["step", "loss", "split"])
+
+
 def poll_training(seen):
     """Timer tick: redraw only the parts of the training panel that changed."""
     log_version, eval_version, status = seen
@@ -208,8 +216,7 @@ def poll_training(seen):
         new_status = trainer.status()
         log = "\n".join(trainer.lines) if trainer.log_version != log_version else gr.skip()
         if trainer.eval_version != eval_version:
-            rows = [r for s, t, v in trainer.evals for r in ((s, t, "train"), (s, v, "val"))]
-            plot = pd.DataFrame(rows, columns=["step", "loss", "split"])
+            plot = loss_frame(trainer.evals)
         else:
             plot = gr.skip()
         seen = (trainer.log_version, trainer.eval_version, new_status)
@@ -450,15 +457,18 @@ def models_table():
 
 
 def model_details(name):
+    """(details text, loss history chart) for a model."""
     if not name or not model_store.model_exists(name):
-        return ""
-    return model_store.describe(model_store.load_info(name))
+        return "", loss_frame([])
+    info = model_store.load_info(name)
+    return model_store.describe(info), loss_frame(info.get("history", []))
 
 
 def refresh_models_tab(current):
     names = model_names()
     current = current if current in names else (names[0] if names else None)
-    return models_table(), gr.update(choices=names, value=current), model_details(current), gr.update(visible=False)
+    return (models_table(), gr.update(choices=names, value=current), *model_details(current),
+            gr.update(visible=False))
 
 
 def ask_delete_model(name):
@@ -479,6 +489,46 @@ def delete_model(name):
 
 
 # ---------- Data ----------
+
+def is_utf8(path):
+    """Whether a file is UTF-8 text (read in pieces, so big files don't fill the memory)."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with open(path, "rb") as f:
+            while piece := f.read(datasets.PIECE_SIZE):
+                decoder.decode(piece)
+            decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def upload_files(paths, target, overwrite, raw, processed, dataset):
+    """Copy uploaded .txt files into data/raw or data/processed."""
+    if not paths:
+        raise gr.Error("Choose one or more .txt files first.")
+    folder = datasets.RAW_DIR if target == "raw" else datasets.PROCESSED_DIR
+    names = [os.path.basename(p) for p in paths]
+    not_txt = [n for n in names if not n.lower().endswith(".txt")]
+    if not_txt:
+        raise gr.Error(f"Only .txt files can be used: {', '.join(not_txt)}")
+    names = [n[:-4] + ".txt" for n in names]  # .TXT -> .txt, so the file lists find them
+    existing = [n for n in names if os.path.exists(os.path.join(folder, n))]
+    if existing and not overwrite:
+        raise gr.Error(f"Already in {folder}: {', '.join(existing)}. Tick 'Overwrite' to replace them.")
+    not_utf8 = [n for p, n in zip(paths, names) if not is_utf8(p)]
+    if not_utf8:
+        raise gr.Error(f"Not UTF-8 text: {', '.join(not_utf8)}. Save them as UTF-8 "
+                       "(for Project Gutenberg books, download the \"Plain Text UTF-8\" version).")
+
+    os.makedirs(folder, exist_ok=True)
+    for p, n in zip(paths, names):
+        shutil.copyfile(p, os.path.join(folder, n))
+    it = "it" if len(names) == 1 else "them"
+    next_step = f"clean {it} below" if target == "raw" else f"build a dataset with {it} below"
+    message = f"Added {', '.join(f'`{n}`' for n in names)} to `{folder}`. Now {next_step}."
+    return message, gr.update(value=None), *refresh_data_tab(raw, processed, dataset)
+
 
 def processed_choices():
     return [(f"{f}  ({os.path.getsize(os.path.join(datasets.PROCESSED_DIR, f)) / 1e6:.2f} MB)", f)
@@ -681,7 +731,7 @@ def build_ui():
                 train_status = gr.Markdown(trainer.status())
                 train_stop = gr.Button("Stop and save", variant="stop", interactive=False, scale=0)
             with gr.Row():
-                train_plot = gr.LinePlot(pd.DataFrame(columns=["step", "loss", "split"]), x="step", y="loss",
+                train_plot = gr.LinePlot(loss_frame([]), x="step", y="loss",
                                          color="split", title="Loss at each evaluation", height=320)
                 train_log = gr.Textbox(label="Log", lines=14, max_lines=14, autoscroll=True, interactive=False)
             gr.Markdown("If val loss goes up while train loss keeps going down, the model is overfitting. "
@@ -709,6 +759,10 @@ def build_ui():
             models_df = gr.Dataframe(label="Models", interactive=False)
             models_pick = gr.Dropdown(label="Details for", **initial(model_names()))
             models_details = gr.Code(label="Details", language=None, interactive=False)
+            models_plot = gr.LinePlot(loss_frame([]), x="step", y="loss", color="split", height=300,
+                                      title="Loss at each evaluation",
+                                      caption="Models trained before loss history was saved start with "
+                                              "an empty chart, it fills in when they are trained again.")
             models_delete = gr.Button("Delete this model", variant="stop")
             with gr.Group(visible=False) as models_confirm:
                 models_confirm_text = gr.Markdown()
@@ -716,8 +770,8 @@ def build_ui():
                     models_yes = gr.Button("Yes, delete it", variant="stop")
                     models_no = gr.Button("Cancel")
 
-            models_outputs = [models_df, models_pick, models_details, models_confirm]
-            models_pick.change(model_details, models_pick, models_details)
+            models_outputs = [models_df, models_pick, models_details, models_plot, models_confirm]
+            models_pick.change(model_details, models_pick, [models_details, models_plot])
             models_delete.click(ask_delete_model, models_pick, [models_confirm, models_confirm_text])
             models_no.click(lambda: gr.update(visible=False), None, models_confirm)
             models_yes.click(delete_model, models_pick, models_outputs)
@@ -725,6 +779,17 @@ def build_ui():
 
         # ----- Data -----
         with gr.Tab("Data") as data_tab:
+            gr.Markdown("### Add text files\nUpload .txt files from your computer (or copy them into the "
+                        "folders yourself).")
+            upload = gr.File(label="Text files", file_count="multiple", file_types=[".txt"])
+            with gr.Row():
+                upload_target = gr.Radio(label="Put them in", value="raw", choices=[
+                    (f"{datasets.RAW_DIR} (Project Gutenberg books, cleaned in step 1)", "raw"),
+                    (f"{datasets.PROCESSED_DIR} (text that's already clean)", "processed")], scale=3)
+                upload_overwrite = gr.Checkbox(label="Overwrite files with the same name", value=False, scale=1)
+            upload_button = gr.Button("Add files")
+            upload_message = gr.Markdown()
+
             gr.Markdown(f"### 1. Clean a Project Gutenberg file\nDownload the \"Plain Text UTF-8\" version of a "
                         f"book into `{datasets.RAW_DIR}`. Cleaning keeps only the book text and writes it to "
                         f"`{datasets.PROCESSED_DIR}`.")
@@ -756,6 +821,8 @@ def build_ui():
                     data_no = gr.Button("Cancel")
 
             data_outputs = [raw_file, build_files, data_df, data_pick, data_confirm]
+            upload_button.click(upload_files, [upload, upload_target, upload_overwrite, raw_file, build_files,
+                                               data_pick], [upload_message, upload, *data_outputs])
             raw_button.click(clean_raw_file, [raw_file, raw_overwrite], [raw_message, build_files])
             build_all.click(lambda: gr.update(value=datasets.list_processed_files()), None, build_files)
             build_button.click(build_dataset, [build_files, build_name, build_clean], [build_message, data_df]) \

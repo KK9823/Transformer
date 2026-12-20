@@ -154,6 +154,8 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
                     progress["best_val_loss"], progress["best_step"] = val_loss, steps_trained
                     message += " | new best, saved best.pt"
                 log(message)
+                # Every evaluation is kept, so the whole loss curve can be shown later (gui.py)
+                info.setdefault("history", []).append([steps_trained, round(train_loss, 4), round(val_loss, 4)])
                 save()
                 if on_eval is not None:
                     on_eval(steps_trained, train_loss, val_loss)

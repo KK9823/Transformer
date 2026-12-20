@@ -79,6 +79,7 @@ def create_model(name, dataset_info, hyperparameters, training):
             "last_train_loss": None,
             "last_val_loss": None,
         },
+        "history": [],  # [step, train loss, val loss] at every evaluation
     }
     save_info(info)
     return info
