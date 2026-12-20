@@ -62,19 +62,24 @@ def chat_stop_tokens(tokenizer):
            ([tokenizer.eot_id] if tokenizer.eot_id is not None else [])
 
 
-def generate_reply(model, tokenizer, conversation, device, attempts=3):
-    """The model's next line. If it gives an empty reply (closes the quote straight away), try again."""
+def generate_reply(model, tokenizer, conversation, device, attempts=3,
+                   temperature=None, top_k=None, max_reply=None):
+    """The model's next line. If it gives an empty reply (closes the quote straight away), try again.
+    temperature, top_k and max_reply default to the values in config.py."""
+    settings = (config.temperature if temperature is None else temperature,
+                config.top_k if top_k is None else top_k,
+                config.chat_max_reply if max_reply is None else max_reply)
     for _ in range(attempts):
-        reply = _sample_reply(model, tokenizer, conversation, device)
+        reply = _sample_reply(model, tokenizer, conversation, device, *settings)
         if reply:
             return reply
     return "..."
 
 
-def _sample_reply(model, tokenizer, conversation, device):
+def _sample_reply(model, tokenizer, conversation, device, temperature, top_k, max_reply):
     prompt = conversation.prompt(model.block_size)
     idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(device)
-    out = model.generate(idx, config.chat_max_reply, temperature=config.temperature, top_k=config.top_k,
+    out = model.generate(idx, max_reply, temperature=temperature, top_k=top_k,
                          stop_token=chat_stop_tokens(tokenizer))
     new_ids = out[0, idx.size(1):].tolist()
     finished = bool(new_ids) and tokenizer.itos[new_ids[-1]] == '"'

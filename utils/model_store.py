@@ -7,6 +7,7 @@
 import json
 import os
 import shutil
+import time
 from datetime import datetime
 
 import torch
@@ -114,7 +115,16 @@ def _atomic_write(target, write):
     # If the program is stopped halfway through saving, the old file is still intact.
     tmp = target + ".tmp"
     write(tmp)
-    os.replace(tmp, target)
+    # On Windows the swap fails while another program (or the GUI loading the model, or OneDrive syncing)
+    # has the file open for a moment, so try again a few times before giving up
+    for attempt in range(50):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
 
 
 def save_checkpoint(name, model, optimizer, scaler, steps_trained):

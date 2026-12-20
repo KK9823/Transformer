@@ -25,6 +25,13 @@ How to use
   6. Manage data: clean Project Gutenberg files and build/view/delete datasets
   7. Delete a model
 
+Graphical interface (GUI)
+- Run "python gui.py" and it opens in your browser (needs Gradio: "pip install gradio")
+- It can do everything the menu can, in 5 tabs: Generate, Chat, Train, Models and Data. Both use the same saved models and datasets
+- Temperature, top k and length are sliders (the defaults come from config.py)
+- Training runs in the background with a live log and loss chart, so you can generate or chat while a model trains. "Stop and save" works like Ctrl+C. Only one model can train at a time
+- Ctrl+C in the terminal closes the GUI (a running training is saved first)
+
 First time setup
 - Datasets and trained models aren't stored in git, so you have to build a dataset first
 - Run main.py, choose "Manage data" > "Build a dataset from processed files", enter "all" and give it a name (Ex: classics)

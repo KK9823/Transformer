@@ -21,20 +21,26 @@ def get_lr(step, tr):
     return tr["min_lr"] + 0.5 * (1 + math.cos(math.pi * progress)) * (tr["learning_rate"] - tr["min_lr"])
 
 
-def train(name):
+def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
     """Train (or continue training) a saved model until its max_steps, or until Ctrl+C.
-    latest.pt is saved every eval_interval steps and when stopped, best.pt whenever val loss improves."""
+    latest.pt is saved every eval_interval steps and when stopped, best.pt whenever val loss improves.
+
+    Optional hooks (used by the GUI, the terminal menu uses the defaults):
+      log(message)            where messages go (print by default)
+      should_stop()           checked every step; when it returns True, training saves and stops
+      on_step(steps, max)     called after every step
+      on_eval(steps, train_loss, val_loss)  called after every evaluation"""
     info = model_store.load_info(name)
     hp, tr, progress = info["hyperparameters"], info["training"], info["progress"]
     dataset_name = info["dataset"]["name"]
 
     # The model can only be trained on its own dataset with the exact same vocab
     if not dataset_exists(dataset_name):
-        print(f"The dataset '{dataset_name}' this model was trained on no longer exists, so it can't be trained.")
+        log(f"The dataset '{dataset_name}' this model was trained on no longer exists, so it can't be trained.")
         return
     tokenizer = model_store.load_vocab(name)
     if load_dataset_vocab(dataset_name).chars != tokenizer.chars:
-        print(f"The dataset '{dataset_name}' was rebuilt with different characters, so this model can't continue on it.")
+        log(f"The dataset '{dataset_name}' was rebuilt with different characters, so this model can't continue on it.")
         return
 
     device = model_store.get_device()
@@ -71,7 +77,7 @@ def train(name):
     # (the split is seeded, so it is the same every time, including when resuming)
     train_positions, val_positions = split_positions(len(data), hp["block_size"], load_dataset_boundaries(dataset_name))
     if len(train_positions) == 0 or len(val_positions) == 0:
-        print("The dataset is too small to split into training and validation for this block_size.")
+        log("The dataset is too small to split into training and validation for this block_size.")
         return
 
     # Average the loss over eval_iters batches (one batch is too noisy to compare)
@@ -91,11 +97,11 @@ def train(name):
         progress["steps_trained"] = steps_trained
         model_store.save_info(info)
 
-    print(f"\nTraining '{name}' on {device}{' (mixed precision)' if use_amp else ''}, "
-          f"step {start_step:,} -> {tr['max_steps']:,}. Press Ctrl+C to stop and save.\n")
+    log(f"\nTraining '{name}' on {device}{' (mixed precision)' if use_amp else ''}, "
+          f"step {start_step:,} -> {tr['max_steps']:,}. Press Ctrl+C (or Stop in the GUI) to stop and save.\n")
 
     if start_step >= tr["max_steps"]:
-        print(f"'{name}' has already been trained for its {tr['max_steps']:,} steps.")
+        log(f"'{name}' has already been trained for its {tr['max_steps']:,} steps.")
         return
 
     steps_trained = start_step
@@ -107,6 +113,9 @@ def train(name):
             lr = get_lr(step, tr)
             for group in optimizer.param_groups:
                 group["lr"] = lr
+
+            if should_stop is not None and should_stop():
+                raise KeyboardInterrupt  # same as Ctrl+C: save and stop
 
             x, y = get_batch(data, train_positions, hp["block_size"], tr["batch_size"])
             x, y = x.to(device), y.to(device)
@@ -124,12 +133,14 @@ def train(name):
             scaler.step(optimizer)
             scaler.update()
             steps_trained = step + 1
+            if on_step is not None:
+                on_step(steps_trained, tr["max_steps"])
 
             if step % 50 == 0:
                 now = time.time()
                 speed = (now - last_time) / max(1, steps_trained - last_step)
                 last_time, last_step = now, steps_trained
-                print(f"step {step:,} | train loss {loss.item():.4f} | lr {lr:.2e} | {speed * 1000:.0f} ms/step")
+                log(f"step {step:,} | train loss {loss.item():.4f} | lr {lr:.2e} | {speed * 1000:.0f} ms/step")
 
             # Evaluate and save every eval_interval steps, and at the very end
             if steps_trained % tr["eval_interval"] == 0 or steps_trained == tr["max_steps"]:
@@ -142,14 +153,16 @@ def train(name):
                     model_store.save_best(name, model)
                     progress["best_val_loss"], progress["best_step"] = val_loss, steps_trained
                     message += " | new best, saved best.pt"
-                print(message)
+                log(message)
                 save()
+                if on_eval is not None:
+                    on_eval(steps_trained, train_loss, val_loss)
 
     except KeyboardInterrupt:
-        print("\nStopped. Saving...")
+        log("\nStopped. Saving...")
         save()
-        print(f"Saved '{name}' at step {steps_trained:,}. Use 'Continue training' to pick up from here.")
+        log(f"Saved '{name}' at step {steps_trained:,}. Use 'Continue training' to pick up from here.")
         return
 
-    print(f"\nTraining finished. '{name}' trained for {steps_trained:,} steps, "
+    log(f"\nTraining finished. '{name}' trained for {steps_trained:,} steps, "
           f"best val loss {progress['best_val_loss']:.4f} at step {progress['best_step']:,}.")
