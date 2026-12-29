@@ -29,7 +29,12 @@ How to use
 
 Installing
 - pip install -r requirements.txt (PyTorch, Gradio for the GUI, pandas, pyarrow for reading SODA files)
-- For an Nvidia GPU, install the CUDA version of PyTorch from pytorch.org first, pip installs the CPU-only version by default
+- For an Nvidia GPU, pip installs the CPU-only version of PyTorch by default. After installing the requirements, replace it with the CUDA version:
+  - pip install --force-reinstall --no-deps torch --index-url https://download.pytorch.org/whl/cu126
+  - cu126 (CUDA 12.6) works with Nvidia drivers that support CUDA 12.6 or newer. Run nvidia-smi to see which CUDA version your driver supports (top right). Newer builds such as cu130 need a newer driver, see pytorch.org for the full list
+  - Check it worked: python -c "import torch; print(torch.__version__, torch.cuda.is_available())" should print a version ending in +cu126 and True
+  - On Windows, if the install fails with "filename too long", turn on long paths (run in an admin PowerShell, then retry): New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -PropertyType DWORD -Force
+  - If a retry then fails with "no RECORD file was found for torch", delete the leftover torch-...dist-info folder in .venv/Lib/site-packages and try again
 
 Graphical interface (GUI)
 - Run "python gui.py" and it opens in your browser
@@ -53,7 +58,7 @@ Training
 - Every eval_interval steps it prints the train and val loss (averaged over eval_iters batches) and saves the model. If val loss goes up while train loss keeps going down, the model is overfitting
 - Training uses a learning rate warmup (warmup_steps) and then slowly lowers it to min_lr by max_steps. If you train a finished model for extra steps, those steps use min_lr
 - The device is picked automatically (device = "auto" in config.py): an Nvidia GPU if PyTorch can use one, then Apple Silicon, then the CPU. Training on a CPU is very slow
-  - If you have an Nvidia GPU but it says "Device: cpu", you have the CPU-only version of PyTorch installed. Install the CUDA version from pytorch.org
+  - If you have an Nvidia GPU but it says "Device: cpu", you have the CPU-only version of PyTorch installed. Install the CUDA version (see Installing above)
 
 How models are stored
 - Each model has its own folder: saved_models/<name>/
