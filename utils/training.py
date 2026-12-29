@@ -1,25 +1,103 @@
 import math
 import os
 import time
+from datetime import datetime
 
 import torch
 import torch.nn.functional as F
 
 import config
 from utils import model_store
-from utils.datasets import dataset_exists, load_dataset_boundaries, load_dataset_data, load_dataset_vocab
+from utils.CharTokenizer import EOT, EOT_CHAR
+from utils.datasets import (dataset_exists, load_dataset_boundaries, load_dataset_data, load_dataset_info,
+                            load_dataset_vocab)
 from utils.GetBatch import get_batch, split_positions
 
 
 def get_lr(step, tr):
     """Linear warmup, then cosine decay from learning_rate down to min_lr at lr_decay_steps.
-    After lr_decay_steps (if training is extended) it stays at min_lr."""
+    After lr_decay_steps (if training is extended) it stays at min_lr.
+    A fine-tuned model starts a new schedule at lr_start_step (the step fine-tuning started at)."""
+    start = tr.get("lr_start_step", 0)
+    step, decay_steps = step - start, tr["lr_decay_steps"] - start
     if step < tr["warmup_steps"]:
         return tr["learning_rate"] * (step + 1) / tr["warmup_steps"]
-    progress = (step - tr["warmup_steps"]) / max(1, tr["lr_decay_steps"] - tr["warmup_steps"])
+    progress = (step - tr["warmup_steps"]) / max(1, decay_steps - tr["warmup_steps"])
     progress = min(progress, 1.0)
     return tr["min_lr"] + 0.5 * (1 + math.cos(math.pi * progress)) * (tr["learning_rate"] - tr["min_lr"])
 
+
+# ---------- Fine-tuning ----------
+
+def show_chars(chars):
+    """Chars as readable text (new lines, tabs and the end-of-story token can't be printed as they are)."""
+    names = {"\n": "\\n", "\t": "\\t", " ": "(space)", EOT_CHAR: EOT}
+    return " ".join(names.get(ch, ch) for ch in chars)
+
+
+def unknown_dataset_chars(name, dataset_name):
+    """Chars in the dataset that the model doesn't know (the model can't learn new ones)."""
+    tokenizer = model_store.load_vocab(name)
+    return [ch for ch in load_dataset_vocab(dataset_name).chars if ch not in tokenizer.stoi]
+
+
+def finetune_problem(name, dataset_name):
+    """Why the model can't be fine-tuned on the dataset, or None if it can."""
+    if not model_store.model_exists(name):
+        return f"There is no model called '{name}'."
+    if not os.path.exists(model_store.path(name, "latest.pt")):
+        return f"'{name}' hasn't been trained yet, so there is nothing to fine-tune. Train it first."
+    if not dataset_exists(dataset_name):
+        return f"There is no dataset called '{dataset_name}'."
+    if model_store.load_info(name)["dataset"]["name"] == dataset_name:
+        return f"'{name}' is already trained on '{dataset_name}'. Use 'Continue training' instead."
+    unknown = unknown_dataset_chars(name, dataset_name)
+    if unknown:
+        shown = show_chars(unknown[:30]) + (" ..." if len(unknown) > 30 else "")
+        return (f"'{dataset_name}' has {len(unknown)} characters '{name}' doesn't know: {shown}. "
+                "Remove them from the text and build the dataset again (converting conversations with "
+                "'only keep conversations this model can read' does this for you).")
+    return None
+
+
+def steps_per_pass(name, dataset_name):
+    """About how many steps it takes to see all of the dataset's training text once."""
+    info = model_store.load_info(name)
+    tr, hp = info["training"], info["hyperparameters"]
+    return max(1, round(load_dataset_info(dataset_name)["characters"] * 0.9 / (tr["batch_size"] * hp["block_size"])))
+
+
+def start_finetune(name, dataset_name, steps, learning_rate, warmup_steps=None):
+    """Set a model up to be fine-tuned on another dataset (then call train(name) to do it).
+    The weights and optimizer state are kept and a new learning rate schedule starts.
+    The best val loss is reset, because a loss on the new data can't be compared with the old one.
+    The old dataset is remembered in info["finetunes"]."""
+    problem = finetune_problem(name, dataset_name)
+    if problem:
+        raise ValueError(problem)
+    info = model_store.load_info(name)
+    tr, progress = info["training"], info["progress"]
+    start = progress["steps_trained"]
+    warmup = config.FINETUNE["warmup_steps"] if warmup_steps is None else warmup_steps
+
+    info.setdefault("finetunes", []).append({
+        "dataset": dataset_name,
+        "from_dataset": info["dataset"]["name"],
+        "start_step": start,
+        "steps": steps,
+        "learning_rate": learning_rate,
+        "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+    })
+    info["dataset"] = load_dataset_info(dataset_name)
+    tr.update(learning_rate=learning_rate, min_lr=learning_rate / 10, warmup_steps=min(warmup, steps // 2),
+              lr_start_step=start, lr_decay_steps=start + steps, max_steps=start + steps)
+    progress.update(best_val_loss=None, best_step=None, last_train_loss=None, last_val_loss=None,
+                    baseline_pending=True)  # measure the loss on the new data before the first step
+    model_store.save_info(info)
+    return info
+
+
+# ---------- Training ----------
 
 def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
     """Train (or continue training) a saved model until its max_steps, or until Ctrl+C.
@@ -34,14 +112,21 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
     hp, tr, progress = info["hyperparameters"], info["training"], info["progress"]
     dataset_name = info["dataset"]["name"]
 
-    # The model can only be trained on its own dataset with the exact same vocab
+    # The dataset may only use chars the model knows (its own dataset, or one it is fine-tuned on)
     if not dataset_exists(dataset_name):
         log(f"The dataset '{dataset_name}' this model was trained on no longer exists, so it can't be trained.")
         return
     tokenizer = model_store.load_vocab(name)
-    if load_dataset_vocab(dataset_name).chars != tokenizer.chars:
-        log(f"The dataset '{dataset_name}' was rebuilt with different characters, so this model can't continue on it.")
+    dataset_vocab = load_dataset_vocab(dataset_name)
+    unknown = [ch for ch in dataset_vocab.chars if ch not in tokenizer.stoi]
+    if unknown:
+        log(f"The dataset '{dataset_name}' has characters this model doesn't know ({show_chars(unknown[:30])}), "
+            "so it can't be trained on it. (Was the dataset rebuilt with different text?)")
         return
+    # Another dataset numbers its chars differently: remap[dataset id] = the model's id for that char
+    remap = None
+    if dataset_vocab.chars != tokenizer.chars:
+        remap = torch.tensor([tokenizer.stoi[ch] for ch in dataset_vocab.chars])
 
     device = model_store.get_device()
     data = load_dataset_data(dataset_name)
@@ -80,15 +165,21 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
         log("The dataset is too small to split into training and validation for this block_size.")
         return
 
+    def batch(positions):
+        x, y = get_batch(data, positions, hp["block_size"], tr["batch_size"])
+        if remap is not None:
+            x, y = remap[x], remap[y]
+        return x.to(device), y.to(device)
+
     # Average the loss over eval_iters batches (one batch is too noisy to compare)
     @torch.no_grad()
     def estimate_loss(positions):
         model.eval()  # turn off dropout for evaluation
         total = 0.0
         for _ in range(tr["eval_iters"]):
-            x, y = get_batch(data, positions, hp["block_size"], tr["batch_size"])
+            x, y = batch(positions)
             with autocast():
-                total += compute_loss(model(x.to(device)), y.to(device)).item()
+                total += compute_loss(model(x), y).item()
         model.train()
         return total / tr["eval_iters"]
 
@@ -96,6 +187,23 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
         model_store.save_checkpoint(name, model, optimizer, scaler, steps_trained)
         progress["steps_trained"] = steps_trained
         model_store.save_info(info)
+
+    def evaluate(label="eval"):
+        train_loss = estimate_loss(train_positions)
+        val_loss = estimate_loss(val_positions)
+        progress["last_train_loss"], progress["last_val_loss"] = train_loss, val_loss
+
+        message = f"step {steps_trained:,} | {label}: train loss {train_loss:.4f} | val loss {val_loss:.4f}"
+        if progress["best_val_loss"] is None or val_loss < progress["best_val_loss"]:
+            model_store.save_best(name, model)
+            progress["best_val_loss"], progress["best_step"] = val_loss, steps_trained
+            message += " | new best, saved best.pt"
+        log(message)
+        # Every evaluation is kept, so the whole loss curve can be shown later (gui.py)
+        info.setdefault("history", []).append([steps_trained, round(train_loss, 4), round(val_loss, 4)])
+        save()
+        if on_eval is not None:
+            on_eval(steps_trained, train_loss, val_loss)
 
     log(f"\nTraining '{name}' on {device}{' (mixed precision)' if use_amp else ''}, "
           f"step {start_step:,} -> {tr['max_steps']:,}. Press Ctrl+C (or Stop in the GUI) to stop and save.\n")
@@ -105,6 +213,9 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
         return
 
     steps_trained = start_step
+    if progress.pop("baseline_pending", False):
+        # Fine-tuning: the loss on the new data before any fine-tuning, to compare the later losses with
+        evaluate("before fine-tuning")
     model.train()
     last_time, last_step = time.time(), start_step
     try:
@@ -117,8 +228,7 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
             if should_stop is not None and should_stop():
                 raise KeyboardInterrupt  # same as Ctrl+C: save and stop
 
-            x, y = get_batch(data, train_positions, hp["block_size"], tr["batch_size"])
-            x, y = x.to(device), y.to(device)
+            x, y = batch(train_positions)
 
             with autocast():
                 loss = compute_loss(model(x), y)
@@ -144,21 +254,7 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
 
             # Evaluate and save every eval_interval steps, and at the very end
             if steps_trained % tr["eval_interval"] == 0 or steps_trained == tr["max_steps"]:
-                train_loss = estimate_loss(train_positions)
-                val_loss = estimate_loss(val_positions)
-                progress["last_train_loss"], progress["last_val_loss"] = train_loss, val_loss
-
-                message = f"step {steps_trained:,} | eval: train loss {train_loss:.4f} | val loss {val_loss:.4f}"
-                if progress["best_val_loss"] is None or val_loss < progress["best_val_loss"]:
-                    model_store.save_best(name, model)
-                    progress["best_val_loss"], progress["best_step"] = val_loss, steps_trained
-                    message += " | new best, saved best.pt"
-                log(message)
-                # Every evaluation is kept, so the whole loss curve can be shown later (gui.py)
-                info.setdefault("history", []).append([steps_trained, round(train_loss, 4), round(val_loss, 4)])
-                save()
-                if on_eval is not None:
-                    on_eval(steps_trained, train_loss, val_loss)
+                evaluate()
 
     except KeyboardInterrupt:
         log("\nStopped. Saving...")

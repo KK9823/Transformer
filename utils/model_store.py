@@ -164,6 +164,27 @@ def load_for_generation(name, device):
     return model, tokenizer, used
 
 
+def copy_model(name, new_name):
+    """Copy a model (weights, optimizer state, progress and history) under a new name.
+    The copy is independent: training or deleting one doesn't affect the other."""
+    info = load_info(name)
+    os.makedirs(model_dir(new_name))  # fails if the folder already exists, so nothing is overwritten
+    try:
+        for filename in ("vocab.json", "latest.pt", "best.pt"):
+            if os.path.exists(path(name, filename)):
+                shutil.copy(path(name, filename), path(new_name, filename))
+        # info.json holds the model's name, which decides where training saves, so it must be changed.
+        # It is written last: the copy only shows up in the lists once it is complete
+        info["name"] = new_name
+        info["created"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        info["copied_from"] = name
+        save_info(info)
+    except BaseException:  # also Ctrl+C: don't leave half a copy behind
+        shutil.rmtree(model_dir(new_name), ignore_errors=True)
+        raise
+    return info
+
+
 def delete_model(name):
     shutil.rmtree(model_dir(name))
 
@@ -180,11 +201,16 @@ def describe(info):
             if pr["last_val_loss"] is not None else "-")
     files = [f for f in ("latest.pt", "best.pt") if os.path.exists(path(info["name"], f))]
 
+    copied = f", copied from {info['copied_from']}" if "copied_from" in info else ""
+
     lines = [
-        f"Model: {info['name']}   (created {info['created']})",
+        f"Model: {info['name']}   (created {info['created']}{copied})",
         f"  Parameters:      {info['parameters']:,}",
         f"  Dataset:         {ds['name']}  ({ds['characters']:,} chars, vocab {ds['vocab_size']})",
         f"                   files: {', '.join(ds['files'])}",
+        *[f"  Fine-tuned:      on {ft['dataset']} from step {ft['start_step']:,} ({ft['steps']:,} steps, "
+          f"learning rate {ft['learning_rate']:g}), before that on {ft['from_dataset']}"
+          for ft in info.get("finetunes", [])],
         "  Hyperparameters: " + ", ".join(f"{k}={v}" for k, v in hp.items()),
         "  Training:        " + ", ".join(f"{k}={v}" for k, v in tr.items()),
         f"  Progress:        {pr['steps_trained']:,} / {tr['max_steps']:,} steps",

@@ -21,20 +21,23 @@ How to use
   2. Chat with a model: talk to a character in a story (see "Chat mode" below)
   3. Train a new model: pick a dataset, give the model a name, pick a size and start training
   4. Continue training a model: carry on from where a model stopped, or train a finished model for extra steps
-  5. View models: a table of all your models, and the full details (dataset, hyperparameters, training progress) of each one
-  6. Manage data: clean Project Gutenberg files and build/view/delete datasets
-  7. Delete a model
+  5. Fine-tune a model on another dataset: train an already trained model further on other text, e.g. conversations so it chats better (see "Fine-tuning for chat" below)
+  6. View models: a table of all your models, and the full details (dataset, hyperparameters, training progress) of each one
+  7. Manage data: clean Project Gutenberg files, convert conversation datasets and build/view/delete datasets
+  8. Copy a model: make an independent copy under a new name (Ex: to train the copy further while keeping the original)
+  9. Delete a model
 
 Installing
-- pip install -r requirements.txt (PyTorch, Gradio for the GUI, pandas)
+- pip install -r requirements.txt (PyTorch, Gradio for the GUI, pandas, pyarrow for reading SODA files)
 - For an Nvidia GPU, install the CUDA version of PyTorch from pytorch.org first, pip installs the CPU-only version by default
 
 Graphical interface (GUI)
 - Run "python gui.py" and it opens in your browser
 - It can do everything the menu can, in 5 tabs: Generate, Chat, Train, Models and Data. Both use the same saved models and datasets
 - Temperature, top k and length are sliders (the defaults come from config.py)
-- The Data tab can also upload .txt files into data/raw or data/processed
-- The Models tab shows a chart of each model's train and val loss over its whole training
+- The Data tab can also upload .txt files into data/raw or data/processed (and SODA .parquet files into data/raw), and convert conversation datasets
+- The Train tab can also fine-tune a model on another dataset
+- The Models tab shows a chart of each model's train and val loss over its whole training, and can copy or delete models (a model can't be copied while it is training)
 - Training runs in the background with a live log and loss chart, so you can generate or chat while a model trains. "Stop and save" works like Ctrl+C. Only one model can train at a time
 - Ctrl+C in the terminal closes the GUI (a running training is saved first)
 
@@ -82,6 +85,24 @@ Chat mode
 - The model only sees its last block_size characters, so with block_size 128 it forgets everything except the last line or two. For chatting, create a model with "custom" size and a bigger block_size (e.g. 512)
 - It is still a story model: it answers like a character in a children's story, not like an assistant. It doesn't know facts and doesn't follow instructions
 
+Fine-tuning for chat
+- Chat mode writes the conversation as a story (see "Chat mode" above), so a model chats better after it is fine-tuned on conversations written the same way
+- 1. Get conversations and put them in data/raw (or upload them in the GUI's Data tab)
+  - TinyDialogues (https://huggingface.co/datasets/styfeng/TinyDialogues): conversations with children, written with simple words. individual_age_data.zip has a file for each child age (tinydialogue_age-2_train.txt, age-5, age-10, age-15). Age 5 is the closest to TinyStories: 96% of its words are among the ~3,000 most common TinyStories words, age 10 has 92%
+  - SODA (https://huggingface.co/datasets/allenai/soda): 1.2 million everyday conversations between named people, each with a short story about them. The words are harder (87%). train.parquet is big (~690 MB), valid.parquet (~80 MB, 146k conversations) is a good start
+- 2. "Manage data" > "Convert conversations": each conversation becomes a short story in data/processed:
+    Lily and Mom were talking.
+    Mom asked, "Do you want to paint with me?"
+    Lily said, "Yes! Can I use the blue one?"
+  - TinyDialogues speakers are roles like "Child" or "Babysitter", they get names instead (Mom, Dad, Grandma and Grandpa are kept). Stage directions like *giggles* and narration lines are left out. SODA's story becomes the opening line
+  - Pick the model you will fine-tune: conversations with characters it doesn't know (emoji, rare symbols) are left out. A model can't learn new characters, so the dataset may only use the ones it already has
+- 3. Build a dataset from the converted file
+- 4. "Fine-tune a model": pick the model and the dataset. By default it fine-tunes a copy, so the original stays as it is
+  - It uses a lower learning rate than normal training (config.FINETUNE) so the model adjusts instead of forgetting everything it learned. It warms up and then decays to a tenth of it
+  - The loss on the new data is measured before the first step, so you can see how much it improves. The best val loss starts over, because a loss on new data can't be compared with the old one
+  - It shows how many steps one pass over the dataset takes. A few passes is usually enough, more and it starts to memorize the conversations (val loss goes up)
+- Fine-tuning doesn't change how much the model remembers: a model with block_size 128 still only sees about the last line or two of the chat. For longer memory, train a new model with a bigger block_size first
+
 Stories and <|endoftext|>
 - "<|endoftext|>" marks the end of a story (TinyStories uses it between every story). It is turned into one special end-of-story token instead of 13 separate characters
 - When files are combined into a dataset, an end-of-story token is also put between files
@@ -93,7 +114,7 @@ Project layout
 - main.py: the menu
 - config.py: size presets and default settings
 - models/: the transformer (embeddings, attention, transformer block, full model)
-- utils/: tokenizer, batching, datasets, saving/loading models, training loop, menu prompts
+- utils/: tokenizer, batching, datasets, conversation converter, saving/loading models, training and fine-tuning, chat, menu prompts
 - data/raw, data/processed: the ebooks, before and after cleaning
 
 Credits:
@@ -104,4 +125,6 @@ Credits:
   - Moby Dick; Or, The Whale by Herman Melville
   - The Odyssey by Homer
   - A Room with a View by E. M. Forster
+- TinyDialogues dataset by Steven Y. Feng, Noah D. Goodman and Michael C. Frank ("Is Child-Directed Speech Effective Training Data for Language Models?", 2024), MIT license
+- SODA dataset by Hyunwoo Kim et al. ("SODA: Million-scale Dialogue Distillation with Social Commonsense Contextualization", 2023), CC BY 4.0
 - TinyStories dataset by Ronen Eldan and Yuanzhi Li ("TinyStories: How Small Can Language Models Be and Still Speak Coherent English?", 2023)

@@ -138,7 +138,9 @@ def _text_pieces(files, clean):
         if not last:
             continue
         newline = "" if last.endswith("\n") else "\n"
-        yield newline if last.rstrip().endswith(EOT_CHAR) else newline + EOT_CHAR + "\n"
+        ending = newline if last.rstrip().endswith(EOT_CHAR) else newline + EOT_CHAR + "\n"
+        if ending:  # an empty piece would break the scan (a file that already ends with <|endoftext|> and a new line)
+            yield ending
 
 
 def build_dataset(name, files, clean=True, progress=print):

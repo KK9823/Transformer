@@ -31,6 +31,15 @@ TRAINING = {
     "eval_iters": 20,           # How many batches are averaged for each evaluation
 }
 
+# Fine-tuning: training an already trained model further on another dataset (e.g. conversations for chat mode).
+# A lower learning rate than normal training, so the model adjusts instead of forgetting what it learned.
+# It warms up, then slowly decays to learning_rate / 10 over the fine-tuning steps.
+FINETUNE = {
+    "learning_rate": 1e-4,
+    "warmup_steps": 100,
+    "max_steps": 3000,
+}
+
 use_amp = True                  # Mixed precision on Nvidia GPUs (faster, less memory). Ignored on cpu/mps
 
 # Generation

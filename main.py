@@ -5,10 +5,10 @@ import os
 import torch
 
 import config
-from utils import datasets, model_store
+from utils import datasets, dialogues, model_store
 from utils.chat import Conversation, clean_message, generate_reply
 from utils.prompts import ask, ask_number, ask_yes_no, choose, choose_many, print_table
-from utils.training import train
+from utils.training import finetune_problem, start_finetune, steps_per_pass, train
 
 
 # ---------- Generate ----------
@@ -240,7 +240,56 @@ def continue_training():
     train(info["name"])
 
 
-# ---------- View / delete models ----------
+# ---------- Fine-tune ----------
+
+def fine_tune():
+    models = [m for m in model_store.list_models() if os.path.exists(model_store.path(m["name"], "latest.pt"))]
+    if not models:
+        print("No trained models yet. Train one first ('Train a new model').")
+        return
+    print("Fine-tuning trains a model further on another dataset, e.g. conversations so it chats better.")
+    print("The dataset can only use characters the model already knows.")
+    i = choose("Fine-tune which model?", [f"{m['name']}  ({m['progress']['steps_trained']:,} steps, dataset: {m['dataset']['name']})"
+                                          for m in models])
+    if i is None:
+        return
+    name = models[i]["name"]
+
+    others = [d for d in datasets.list_datasets() if d["name"] != models[i]["dataset"]["name"]]
+    if not others:
+        print("There is no other dataset yet. Build the one to fine-tune on first ('Manage data').")
+        return
+    i = choose("Fine-tune it on which dataset?", [f"{d['name']}  ({d['characters']:,} chars)" for d in others])
+    if i is None:
+        return
+    dataset_name = others[i]["name"]
+    problem = finetune_problem(name, dataset_name)
+    if problem:
+        print(problem)
+        return
+
+    target = name
+    if ask_yes_no(f"Fine-tune a copy, so '{name}' itself stays as it is?", default=True):
+        target = ask_new_name("model", model_store.model_exists)
+        if target is None:
+            return
+
+    print(f"Going through all of '{dataset_name}' once takes about {steps_per_pass(name, dataset_name):,} steps.")
+    steps = ask_number("How many steps to fine-tune for", config.FINETUNE["max_steps"], min_value=1)
+    lr = ask_number("Learning rate (lower than normal training, so it doesn't forget what it learned)",
+                    config.FINETUNE["learning_rate"], cast=float, min_value=1e-9)
+    what = f"a copy of '{name}' called '{target}'" if target != name else f"'{name}'"
+    if not ask_yes_no(f"Fine-tune {what} on '{dataset_name}' for {steps:,} steps?", default=True):
+        return
+
+    if target != name:
+        print("Copying...")
+        model_store.copy_model(name, target)
+    start_finetune(target, dataset_name, steps, lr)
+    train(target)
+
+
+# ---------- View / copy / delete models ----------
 
 def view_models():
     models = model_store.list_models()
@@ -264,6 +313,28 @@ def view_models():
         print("\n" + model_store.describe(models[i]) + "\n")
 
 
+def copy_model():
+    models = model_store.list_models()
+    if not models:
+        print("No models to copy.")
+        return
+    i = choose("Copy which model?", [f"{m['name']}  ({m['progress']['steps_trained']:,} steps, dataset: {m['dataset']['name']})"
+                                     for m in models])
+    if i is None:
+        return
+    name = models[i]["name"]
+    new_name = ask_new_name("model", model_store.model_exists)
+    if new_name is None:
+        return
+    print("Copying...")
+    try:
+        model_store.copy_model(name, new_name)
+    except OSError as e:
+        print(f"Copying failed: {e}")
+        return
+    print(f"Copied '{name}' to '{new_name}'.")
+
+
 def delete_model():
     models = model_store.list_models()
     if not models:
@@ -281,7 +352,7 @@ def delete_model():
 # ---------- Manage data ----------
 
 def clean_raw_file():
-    files = datasets.list_raw_files()
+    files = [f for f in datasets.list_raw_files() if not dialogues.is_dialogue_file(f)]  # those are converted
     if not files:
         print(f"No .txt files in {datasets.RAW_DIR}. Download a Project Gutenberg ebook (Plain Text UTF-8) and put it there.")
         return
@@ -300,6 +371,47 @@ def clean_raw_file():
         return
     print(f"Written to {out_path}")
     print("Tip: open it and remove anything that isn't the story (table of contents, notes, etc.) before building a dataset.")
+
+
+def convert_dialogues():
+    files = dialogues.list_dialogue_files()
+    if not files:
+        print(f"No conversation files in {datasets.RAW_DIR}. Put TinyDialogues .txt files or SODA .parquet files there:")
+        print("  TinyDialogues: https://huggingface.co/datasets/styfeng/TinyDialogues (one file per child age "
+              "in individual_age_data.zip, age 5 is closest to TinyStories)")
+        print("  SODA: https://huggingface.co/datasets/allenai/soda (needs: pip install pyarrow)")
+        return
+    i = choose("Which file to convert?", files)
+    if i is None:
+        return
+    filename = files[i]
+
+    while True:
+        output = ask("Name of the new file in data/processed", dialogues.default_output_name(filename))
+        if datasets.is_valid_name(output):
+            break
+        print("  Only letters, numbers, - and _ please (max 50 characters).")
+    out_path = os.path.join(datasets.PROCESSED_DIR, output + ".txt")
+    if os.path.exists(out_path) and not ask_yes_no(f"{out_path} already exists. Overwrite it?", default=False):
+        return
+
+    tokenizer = None
+    models = model_store.list_models()
+    if models and ask_yes_no("Only keep conversations with characters a model knows? "
+                             "(needed to fine-tune that model on them)", default=True):
+        j = choose("Which model will you fine-tune?", [m["name"] for m in models])
+        if j is None:
+            return
+        tokenizer = model_store.load_vocab(models[j]["name"])
+
+    print("Converting (big files can take a few minutes)...")
+    try:
+        stats = dialogues.convert(filename, output, tokenizer, progress=print)
+    except ValueError as e:
+        print(e)
+        return
+    print(dialogues.summary(stats))
+    print("Next: build a dataset from it ('Build a dataset from processed files'), then 'Fine-tune a model'.")
 
 
 def build_dataset():
@@ -365,6 +477,8 @@ def delete_dataset():
 def manage_data():
     actions = [
         ("Clean a Project Gutenberg file (data/raw -> data/processed)", clean_raw_file),
+        ("Convert conversations (TinyDialogues or SODA) into chat stories (data/raw -> data/processed)",
+         convert_dialogues),
         ("Build a dataset from processed files", build_dataset),
         ("View datasets", view_datasets),
         ("Delete a dataset", delete_dataset),
@@ -384,8 +498,10 @@ MENU = [
     ("Chat with a model", chat),
     ("Train a new model", train_new_model),
     ("Continue training a model", continue_training),
+    ("Fine-tune a model on another dataset (e.g. conversations for chat)", fine_tune),
     ("View models", view_models),
     ("Manage data (clean files, build datasets)", manage_data),
+    ("Copy a model", copy_model),
     ("Delete a model", delete_model),
 ]
 

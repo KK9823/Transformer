@@ -14,9 +14,9 @@ import pandas as pd
 import torch
 
 import config
-from utils import datasets, model_store
+from utils import datasets, dialogues, model_store
 from utils.chat import Conversation, clean_message, generate_reply
-from utils.training import train
+from utils.training import finetune_problem, start_finetune, steps_per_pass, train
 
 DEVICE = model_store.get_device()
 
@@ -446,6 +446,56 @@ def continue_training(name, extra_steps):
     return f"Continuing '{name}'.", dropdown(continue_choices(), name), *continue_info(name)
 
 
+def refresh_train_lists(dataset, model, ft_model, ft_dataset):
+    return (dropdown(dataset_choices(), dataset), dropdown(continue_choices(), model),
+            dropdown(finetune_choices(), ft_model), dropdown(dataset_choices(), ft_dataset))
+
+
+# ---------- Fine-tune ----------
+
+def finetune_choices():
+    return [(f"{m['name']}  ({m['progress']['steps_trained']:,} steps, {m['dataset']['name']})", m["name"])
+            for m in model_store.list_models() if os.path.exists(model_store.path(m["name"], "latest.pt"))]
+
+
+def finetune_info(name, dataset_name):
+    if not name or not dataset_name:
+        return ""
+    problem = finetune_problem(name, dataset_name)
+    if problem:
+        return f"⚠️ {problem}"
+    return (f"Going through all of `{dataset_name}` once takes about **{steps_per_pass(name, dataset_name):,} "
+            "steps**. The loss on the new data is measured before the first step, so you can compare.")
+
+
+def finetune(name, dataset_name, as_copy, copy_name, steps, learning_rate):
+    if trainer.is_running():
+        raise gr.Error(f"'{trainer.name}' is already training. Stop it first.")
+    if not name or not dataset_name:
+        raise gr.Error("Pick a model and a dataset.")
+    problem = finetune_problem(name, dataset_name)
+    if problem:
+        raise gr.Error(problem)
+    if not steps or steps < 1:
+        raise gr.Error("Fine-tune for at least 1 step.")
+    if not learning_rate or learning_rate <= 0:
+        raise gr.Error("The learning rate must be above 0.")
+
+    target = name
+    if as_copy:
+        target = (copy_name or "").strip()
+        if not datasets.is_valid_name(target):
+            raise gr.Error("Give the copy a name: only letters, numbers, - and _ (max 50 characters).")
+        if model_store.model_exists(target):
+            raise gr.Error(f"A model called '{target}' already exists.")
+        model_store.copy_model(name, target)
+    start_finetune(target, dataset_name, int(steps), float(learning_rate))
+    trainer.start(target)
+    message = f"Fine-tuning '{target}' on '{dataset_name}'" + (f" (a copy of '{name}')." if as_copy else ".")
+    return (message, dropdown(continue_choices(), target), dropdown(finetune_choices(), target), "",
+            finetune_info(target, dataset_name))
+
+
 # ---------- Models ----------
 
 def models_table():
@@ -469,6 +519,25 @@ def refresh_models_tab(current):
     current = current if current in names else (names[0] if names else None)
     return (models_table(), gr.update(choices=names, value=current), *model_details(current),
             gr.update(visible=False))
+
+
+def copy_model(name, new_name):
+    if not name or not model_store.model_exists(name):
+        raise gr.Error("Pick a model.")
+    # Training could save halfway through the copy, which would mix files from different steps
+    if trainer.using(model_name=name):
+        raise gr.Error(f"'{name}' is training right now. Stop it first.")
+    new_name = (new_name or "").strip()
+    if not datasets.is_valid_name(new_name):
+        raise gr.Error("Give the copy a name: only letters, numbers, - and _ (max 50 characters).")
+    if model_store.model_exists(new_name):
+        raise gr.Error(f"A model called '{new_name}' already exists.")
+    try:
+        model_store.copy_model(name, new_name)
+    except OSError as e:
+        raise gr.Error(f"Copying failed: {e}")
+    gr.Info(f"Copied '{name}' to '{new_name}'.")
+    return "", *refresh_models_tab(new_name)
 
 
 def ask_delete_model(name):
@@ -503,20 +572,23 @@ def is_utf8(path):
     return True
 
 
-def upload_files(paths, target, overwrite, raw, processed, dataset):
+def upload_files(paths, target, overwrite, raw, processed, dataset, conversations):
     """Copy uploaded .txt files into data/raw or data/processed."""
     if not paths:
         raise gr.Error("Choose one or more .txt files first.")
     folder = datasets.RAW_DIR if target == "raw" else datasets.PROCESSED_DIR
     names = [os.path.basename(p) for p in paths]
-    not_txt = [n for n in names if not n.lower().endswith(".txt")]
+    not_txt = [n for n in names if not n.lower().endswith((".txt", ".parquet"))]
     if not_txt:
-        raise gr.Error(f"Only .txt files can be used: {', '.join(not_txt)}")
-    names = [n[:-4] + ".txt" for n in names]  # .TXT -> .txt, so the file lists find them
+        raise gr.Error(f"Only .txt (and SODA .parquet) files can be used: {', '.join(not_txt)}")
+    # .TXT -> .txt, so the file lists find them
+    names = [os.path.splitext(n)[0] + os.path.splitext(n)[1].lower() for n in names]
+    if target != "raw" and any(n.endswith(".parquet") for n in names):
+        raise gr.Error(f".parquet files (SODA) go in {datasets.RAW_DIR}, they are converted from there.")
     existing = [n for n in names if os.path.exists(os.path.join(folder, n))]
     if existing and not overwrite:
         raise gr.Error(f"Already in {folder}: {', '.join(existing)}. Tick 'Overwrite' to replace them.")
-    not_utf8 = [n for p, n in zip(paths, names) if not is_utf8(p)]
+    not_utf8 = [n for p, n in zip(paths, names) if n.endswith(".txt") and not is_utf8(p)]
     if not_utf8:
         raise gr.Error(f"Not UTF-8 text: {', '.join(not_utf8)}. Save them as UTF-8 "
                        "(for Project Gutenberg books, download the \"Plain Text UTF-8\" version).")
@@ -527,7 +599,12 @@ def upload_files(paths, target, overwrite, raw, processed, dataset):
     it = "it" if len(names) == 1 else "them"
     next_step = f"clean {it} below" if target == "raw" else f"build a dataset with {it} below"
     message = f"Added {', '.join(f'`{n}`' for n in names)} to `{folder}`. Now {next_step}."
-    return message, gr.update(value=None), *refresh_data_tab(raw, processed, dataset)
+    return message, gr.update(value=None), *refresh_data_tab(raw, processed, dataset, conversations)
+
+
+def gutenberg_files():
+    """The .txt files in data/raw, except conversation files (those are converted, not cleaned)."""
+    return [f for f in datasets.list_raw_files() if not dialogues.is_dialogue_file(f)]
 
 
 def processed_choices():
@@ -547,6 +624,46 @@ def clean_raw_file(filename, overwrite):
         raise gr.Error(str(e))
     return (f"Written to `{out_path}`. Tip: open it and remove anything that isn't the story "
             "(table of contents, notes, etc.) before building a dataset."), gr.update(choices=processed_choices())
+
+
+def convert_dialogues(filename, output, model_name, overwrite):
+    if not filename:
+        raise gr.Error(f"Pick a file. (Put TinyDialogues .txt or SODA .parquet files in {datasets.RAW_DIR})")
+    output = (output or "").strip() or dialogues.default_output_name(filename)
+    if not datasets.is_valid_name(output):
+        raise gr.Error("Name the new file: only letters, numbers, - and _ (max 50 characters).")
+    out_path = os.path.join(datasets.PROCESSED_DIR, output + ".txt")
+    if os.path.exists(out_path) and not overwrite:
+        raise gr.Error(f"{out_path} already exists. Tick 'Overwrite' to replace it.")
+    tokenizer = model_store.load_vocab(model_name) if model_name else None
+
+    # Convert in a thread so the progress can be shown while it works
+    latest = {"message": "starting"}
+    result = {}
+
+    def progress(message="", end="\n"):
+        if message.strip():
+            latest["message"] = message.strip()
+
+    def work():
+        try:
+            result["stats"] = dialogues.convert(filename, output, tokenizer, progress=progress)
+        except Exception as e:
+            result["error"] = e
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        yield f"Converting `{filename}`: {latest['message']}", gr.skip()
+        thread.join(0.5)
+    if "error" in result:
+        raise gr.Error(f"Converting failed: {result['error']}")
+    yield (dialogues.summary(result["stats"]) + " Now build a dataset with it below, then fine-tune a model "
+           "on it in the Train tab."), gr.update(choices=processed_choices())
+
+
+def conversion_choices():
+    return [("(no model: keep every character)", "")] + [(n, n) for n in model_names()]
 
 
 def build_dataset(files, name, clean):
@@ -594,11 +711,12 @@ def datasets_table():
     return pd.DataFrame(rows, columns=["Name", "Characters", "Stories", "Vocab", "Models", "Files"])
 
 
-def refresh_data_tab(raw, processed, dataset):
+def refresh_data_tab(raw, processed, dataset, conversations):
     files = datasets.list_processed_files()
-    return (dropdown(datasets.list_raw_files(), raw),
+    return (dropdown(gutenberg_files(), raw),
             gr.update(choices=processed_choices(), value=[f for f in (processed or []) if f in files]),
-            datasets_table(), dropdown(dataset_names(), dataset), gr.update(visible=False))
+            datasets_table(), dropdown(dataset_names(), dataset), gr.update(visible=False),
+            dropdown(dialogues.list_dialogue_files(), conversations))
 
 
 def ask_delete_dataset(name):
@@ -613,12 +731,12 @@ def ask_delete_dataset(name):
                                      f"(the files in {datasets.PROCESSED_DIR} are kept)")
 
 
-def delete_dataset(name, raw, processed):
+def delete_dataset(name, raw, processed, conversations):
     if trainer.using(dataset_name=name):
         raise gr.Error(f"A model is training on '{name}' right now. Stop it first.")
     datasets.delete_dataset(name)
     gr.Info(f"Deleted '{name}'.")
-    return refresh_data_tab(raw, processed, None)
+    return refresh_data_tab(raw, processed, None, conversations)
 
 
 # ---------- The page ----------
@@ -726,6 +844,25 @@ def build_ui():
                     cont_button = gr.Button("Continue training", variant="primary")
                     cont_message = gr.Markdown()
 
+            gr.Markdown("### Fine-tune a model on another dataset\nTrain an already trained model further on "
+                        "other text, e.g. conversations so it chats better (convert them in the Data tab). "
+                        "The dataset can only use characters the model already knows.")
+            with gr.Row():
+                with gr.Column():
+                    ft_model = gr.Dropdown(label="Model", **initial(finetune_choices()))
+                    ft_dataset = gr.Dropdown(label="Dataset to fine-tune on", **initial(dataset_choices()))
+                    ft_info = gr.Markdown()
+                with gr.Column():
+                    ft_copy = gr.Checkbox(label="Fine-tune a copy (the original model stays as it is)", value=True)
+                    ft_copy_name = gr.Textbox(label="Name for the copy", placeholder="letters, numbers, - and _")
+                    with gr.Row():
+                        ft_steps = gr.Number(label="Steps", value=config.FINETUNE["max_steps"], precision=0,
+                                             minimum=1)
+                        ft_lr = gr.Number(label="Learning rate", value=config.FINETUNE["learning_rate"],
+                                          info="Lower than normal training, so it doesn't forget what it learned")
+                    ft_button = gr.Button("Start fine-tuning", variant="primary")
+                    ft_message = gr.Markdown()
+
             gr.Markdown("### Progress")
             with gr.Row():
                 train_status = gr.Markdown(trainer.status())
@@ -748,11 +885,15 @@ def build_ui():
             cont_button.click(continue_training, [cont_model, cont_extra],
                               [cont_message, cont_model, cont_info, cont_extra])
             train_stop.click(stop_training)
+            gr.on([ft_model.change, ft_dataset.change], finetune_info, [ft_model, ft_dataset], ft_info)
+            ft_copy.change(lambda c: gr.update(visible=c), ft_copy, ft_copy_name)
+            ft_button.click(finetune, [ft_model, ft_dataset, ft_copy, ft_copy_name, ft_steps, ft_lr],
+                            [ft_message, cont_model, ft_model, ft_copy_name, ft_info])
 
             seen = gr.State((-1, -1, None))
             gr.Timer(1.0).tick(poll_training, seen, [seen, train_status, train_log, train_plot, train_stop])
-            train_tab.select(lambda d, m: (dropdown(dataset_choices(), d), dropdown(continue_choices(), m)),
-                             [new_dataset, cont_model], [new_dataset, cont_model])
+            train_lists = [new_dataset, cont_model, ft_model, ft_dataset]
+            train_tab.select(refresh_train_lists, train_lists, train_lists)
 
         # ----- Models -----
         with gr.Tab("Models") as models_tab:
@@ -763,6 +904,10 @@ def build_ui():
                                       title="Loss at each evaluation",
                                       caption="Models trained before loss history was saved start with "
                                               "an empty chart, it fills in when they are trained again.")
+            with gr.Row(equal_height=True):
+                models_copy_name = gr.Textbox(label="Name for the copy", placeholder="letters, numbers, - and _",
+                                              scale=3)
+                models_copy = gr.Button("Copy this model", scale=1)
             models_delete = gr.Button("Delete this model", variant="stop")
             with gr.Group(visible=False) as models_confirm:
                 models_confirm_text = gr.Markdown()
@@ -772,6 +917,8 @@ def build_ui():
 
             models_outputs = [models_df, models_pick, models_details, models_plot, models_confirm]
             models_pick.change(model_details, models_pick, [models_details, models_plot])
+            gr.on([models_copy.click, models_copy_name.submit], copy_model, [models_pick, models_copy_name],
+                  [models_copy_name, *models_outputs])
             models_delete.click(ask_delete_model, models_pick, [models_confirm, models_confirm_text])
             models_no.click(lambda: gr.update(visible=False), None, models_confirm)
             models_yes.click(delete_model, models_pick, models_outputs)
@@ -781,7 +928,7 @@ def build_ui():
         with gr.Tab("Data") as data_tab:
             gr.Markdown("### Add text files\nUpload .txt files from your computer (or copy them into the "
                         "folders yourself).")
-            upload = gr.File(label="Text files", file_count="multiple", file_types=[".txt"])
+            upload = gr.File(label="Text files", file_count="multiple", file_types=[".txt", ".parquet"])
             with gr.Row():
                 upload_target = gr.Radio(label="Put them in", value="raw", choices=[
                     (f"{datasets.RAW_DIR} (Project Gutenberg books, cleaned in step 1)", "raw"),
@@ -794,10 +941,28 @@ def build_ui():
                         f"book into `{datasets.RAW_DIR}`. Cleaning keeps only the book text and writes it to "
                         f"`{datasets.PROCESSED_DIR}`.")
             with gr.Row():
-                raw_file = gr.Dropdown(label="File", scale=3, **initial(datasets.list_raw_files()))
+                raw_file = gr.Dropdown(label="File", scale=3, **initial(gutenberg_files()))
                 raw_overwrite = gr.Checkbox(label="Overwrite if it already exists", value=False, scale=1)
             raw_button = gr.Button("Clean")
             raw_message = gr.Markdown()
+
+            gr.Markdown(f"### Or: convert conversations into chat stories\nTurns TinyDialogues (.txt) or SODA "
+                        f"(.parquet) files from `{datasets.RAW_DIR}` into stories in the format chat mode uses "
+                        f"(`Lily said, \"...\"`), written to `{datasets.PROCESSED_DIR}`. Get them from "
+                        "[TinyDialogues](https://huggingface.co/datasets/styfeng/TinyDialogues) (the files for "
+                        "each child age are in individual_age_data.zip; age 5 is closest to TinyStories) or "
+                        "[SODA](https://huggingface.co/datasets/allenai/soda).")
+            with gr.Row():
+                conv_file = gr.Dropdown(label="File", scale=2, **initial(dialogues.list_dialogue_files()))
+                conv_output = gr.Textbox(label="Name of the new file", scale=2,
+                                         placeholder="Empty: the file's name + _chat")
+            with gr.Row():
+                conv_model = gr.Dropdown(label="Only keep conversations with characters this model knows",
+                                         info="Pick the model you will fine-tune, otherwise it can't use them",
+                                         scale=3, **initial(conversion_choices()))
+                conv_overwrite = gr.Checkbox(label="Overwrite if it already exists", value=False, scale=1)
+            conv_button = gr.Button("Convert")
+            conv_message = gr.Markdown()
 
             gr.Markdown(f"### 2. Build a dataset\nCombine files from `{datasets.PROCESSED_DIR}` "
                         "(your own cleaned text files work too).")
@@ -820,26 +985,30 @@ def build_ui():
                     data_yes = gr.Button("Yes, delete it", variant="stop")
                     data_no = gr.Button("Cancel")
 
-            data_outputs = [raw_file, build_files, data_df, data_pick, data_confirm]
-            upload_button.click(upload_files, [upload, upload_target, upload_overwrite, raw_file, build_files,
-                                               data_pick], [upload_message, upload, *data_outputs])
+            data_outputs = [raw_file, build_files, data_df, data_pick, data_confirm, conv_file]
+            data_inputs = [raw_file, build_files, data_pick, conv_file]
+            upload_button.click(upload_files, [upload, upload_target, upload_overwrite, *data_inputs],
+                                [upload_message, upload, *data_outputs])
+            conv_file.change(lambda f: dialogues.default_output_name(f) if f else "", conv_file, conv_output)
+            conv_button.click(convert_dialogues, [conv_file, conv_output, conv_model, conv_overwrite],
+                              [conv_message, build_files])
             raw_button.click(clean_raw_file, [raw_file, raw_overwrite], [raw_message, build_files])
             build_all.click(lambda: gr.update(value=datasets.list_processed_files()), None, build_files)
             build_button.click(build_dataset, [build_files, build_name, build_clean], [build_message, data_df]) \
-                .then(refresh_data_tab, [raw_file, build_files, data_pick], data_outputs)
+                .then(refresh_data_tab, data_inputs, data_outputs)
             data_delete.click(ask_delete_dataset, data_pick, [data_confirm, data_confirm_text])
             data_no.click(lambda: gr.update(visible=False), None, data_confirm)
-            data_yes.click(delete_dataset, [data_pick, raw_file, build_files], data_outputs)
-            data_tab.select(refresh_data_tab, [raw_file, build_files, data_pick], data_outputs)
+            data_yes.click(delete_dataset, [data_pick, raw_file, build_files, conv_file], data_outputs)
+            data_tab.select(lambda *cur: (*refresh_data_tab(*cur[:-1]), dropdown(conversion_choices(), cur[-1])),
+                            [*data_inputs, conv_model], [*data_outputs, conv_model])
 
         # Fill in every list when the page opens
         demo.load(lambda cur: dropdown(generate_choices(), cur), gen_model, gen_model)
         demo.load(lambda cur: dropdown(chat_choices(), cur),
                   chat_model, chat_model)
-        demo.load(lambda d, m: (dropdown(dataset_choices(), d), dropdown(continue_choices(), m)),
-                  [new_dataset, cont_model], [new_dataset, cont_model])
+        demo.load(refresh_train_lists, train_lists, train_lists)
         demo.load(refresh_models_tab, models_pick, models_outputs)
-        demo.load(refresh_data_tab, [raw_file, build_files, data_pick], data_outputs)
+        demo.load(refresh_data_tab, data_inputs, data_outputs)
     return demo
 
 
