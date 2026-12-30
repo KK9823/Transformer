@@ -10,3 +10,11 @@ data/datasets/
 
 # Big downloaded text files (GitHub rejects files over 100 MB)
 data/processed/TinyStories*.txt
+
+# Raw data files (often huge, e.g. TinyDialogues or SODA): only the 5 example ebooks are kept in git
+data/raw/*
+!data/raw/ARoomWithAView.txt
+!data/raw/MobyDickOrTheWhale.txt
+!data/raw/PrideAndPrejudice.txt
+!data/raw/TheOdyssey.txt
+!data/raw/WindsOfRebellion.txt
