@@ -81,10 +81,12 @@ How do I change the training data?
 
 Chat mode
 - The model only knows how to continue stories, so a chat is written as a story where two characters talk. Your messages become one character's lines and the model writes the other character's replies:
-    Tom and Lily were best friends. One day, they were playing in the park.
+    Tom and Lily were talking.
     Tom asked, "Do you want to play?"
     Lily said, "   <- the model continues from here, and its reply ends at the closing quote
 - When you start a chat you pick both characters' names and the opening line (Enter keeps the defaults from config.py)
+- The default opening, "{user} and {bot} were talking.", is the same one converted conversations start with, so a fine-tuned model recognises it. A story-style opening pulls the model back into telling a story
+- Chat uses its own temperature (0.5) and top k (20) from config.py, lower than for generating stories, so replies stay closer to the conversation. In the GUI they are sliders
 - Commands while chatting: /story shows the story text the model sees, /retry gets a new reply to your last message, /reset starts over, Enter on an empty message goes back to the menu
 - It works best with a model trained on stories with lots of dialogue, like TinyStories
 - The model only sees its last block_size characters, so with block_size 128 it forgets everything except the last line or two. For chatting, create a model with "custom" size and a bigger block_size (e.g. 512)

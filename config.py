@@ -50,7 +50,9 @@ default_length = 300            # Default amount of characters to generate
 # Chat mode (defaults, you can change them each time you start a chat)
 chat_user_name = "Tom"          # your character
 chat_bot_name = "Lily"          # the model's character
-chat_opening = "{user} and {bot} were best friends. One day, they were playing in the park."
+chat_opening = "{user} and {bot} were talking."  # the same opening as converted conversations (utils/dialogues.py)
+chat_temperature = 0.5         # lower than for stories, so replies stay closer to what was said
+chat_top_k = 20                # only pick from the 20 most likely chars (None to turn off)
 chat_max_reply = 200            # Longest reply in characters
 
 # "auto" picks an Nvidia GPU ("cuda"), then Apple Silicon ("mps"), then "cpu".

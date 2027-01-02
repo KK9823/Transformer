@@ -788,9 +788,9 @@ def build_ui():
                                               value=config.chat_opening, info="{user} and {bot} become the names")
                     chat_start = gr.Button("Start new chat", variant="primary")
                     with gr.Accordion("Generation settings", open=False):
-                        chat_temperature = gr.Slider(0.1, 2.0, value=config.temperature, step=0.05,
+                        chat_temperature = gr.Slider(0.1, 2.0, value=config.chat_temperature, step=0.05,
                                                      label="Temperature")
-                        chat_top_k = gr.Slider(0, 100, value=config.top_k or 0, step=1, label="Top k (0 = off)")
+                        chat_top_k = gr.Slider(0, 100, value=config.chat_top_k or 0, step=1, label="Top k (0 = off)")
                         chat_max_reply = gr.Slider(10, 500, value=config.chat_max_reply, step=10,
                                                    label="Longest reply (characters)")
                 with gr.Column(scale=2):

@@ -65,9 +65,9 @@ def chat_stop_tokens(tokenizer):
 def generate_reply(model, tokenizer, conversation, device, attempts=3,
                    temperature=None, top_k=None, max_reply=None):
     """The model's next line. If it gives an empty reply (closes the quote straight away), try again.
-    temperature, top_k and max_reply default to the values in config.py."""
-    settings = (config.temperature if temperature is None else temperature,
-                config.top_k if top_k is None else top_k,
+    temperature, top_k and max_reply default to the chat values in config.py."""
+    settings = (config.chat_temperature if temperature is None else temperature,
+                config.chat_top_k if top_k is None else top_k,
                 config.chat_max_reply if max_reply is None else max_reply)
     for _ in range(attempts):
         reply = _sample_reply(model, tokenizer, conversation, device, *settings)
