@@ -89,4 +89,4 @@ There is no test suite, linter or build step. To check a change, write a throwaw
 
 - Code comments and user-facing text use plain, simple English, as in the existing code. Keep the README in sync when behaviour changes. The README is the user-facing documentation.
 - Git: commits so far go to `main`. The user has asked for feature branches before and then merged them into `main` and deleted them.
-- Not in git: `saved_models/`, `data/datasets/`, large `data/processed/TinyStories*.txt`.
+- Not in git: `saved_models/`, `data/datasets/`, and everything in `data/raw/` and `data/processed/` except the 5 example ebooks.

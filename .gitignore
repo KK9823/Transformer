@@ -8,8 +8,13 @@ saved_models/
 # Built datasets (created from main.py > Manage data, from the files in data/processed)
 data/datasets/
 
-# Big downloaded text files (GitHub rejects files over 100 MB)
-data/processed/TinyStories*.txt
+# Processed data files (often huge, e.g. TinyStories): only the 5 example ebooks are kept in git
+data/processed/*
+!data/processed/ARoomWithAView_processed.txt
+!data/processed/MobyDickOrTheWhale_processed.txt
+!data/processed/PrideAndPrejudice_processed.txt
+!data/processed/TheOdyssey_processed.txt
+!data/processed/WindsOfRebellion_processed.txt
 
 # Raw data files (often huge, e.g. TinyDialogues or SODA): only the 5 example ebooks are kept in git
 data/raw/*
