@@ -10,7 +10,8 @@ import config
 from utils import model_store
 from utils.CharTokenizer import EOT, EOT_CHAR
 from utils.datasets import (dataset_exists, load_dataset_boundaries, load_dataset_data, load_dataset_info,
-                            load_dataset_vocab)
+                            load_dataset_vocab, token_count)
+from utils.tokenizers import kind_of
 from utils.GetBatch import get_batch, split_positions
 
 
@@ -49,8 +50,11 @@ def finetune_problem(name, dataset_name):
         return f"'{name}' hasn't been trained yet, so there is nothing to fine-tune. Train it first."
     if not dataset_exists(dataset_name):
         return f"There is no dataset called '{dataset_name}'."
-    if model_store.load_info(name)["dataset"]["name"] == dataset_name:
+    info = model_store.load_info(name)
+    if info["dataset"]["name"] == dataset_name:
         return f"'{name}' is already trained on '{dataset_name}'. Use 'Continue training' instead."
+    if kind_of(info) == "bpe" or kind_of(load_dataset_info(dataset_name)) == "bpe":
+        return "Fine-tuning with BPE models or datasets isn't supported yet. Both must use characters."
     unknown = unknown_dataset_chars(name, dataset_name)
     if unknown:
         shown = show_chars(unknown[:30]) + (" ..." if len(unknown) > 30 else "")
@@ -64,7 +68,7 @@ def steps_per_pass(name, dataset_name):
     """About how many steps it takes to see all of the dataset's training text once."""
     info = model_store.load_info(name)
     tr, hp = info["training"], info["hyperparameters"]
-    return max(1, round(load_dataset_info(dataset_name)["characters"] * 0.9 / (tr["batch_size"] * hp["block_size"])))
+    return max(1, round(token_count(load_dataset_info(dataset_name)) * 0.9 / (tr["batch_size"] * hp["block_size"])))
 
 
 def start_finetune(name, dataset_name, steps, learning_rate, warmup_steps=None):
@@ -118,14 +122,18 @@ def train(name, log=print, should_stop=None, on_step=None, on_eval=None):
         return
     tokenizer = model_store.load_vocab(name)
     dataset_vocab = load_dataset_vocab(dataset_name)
-    unknown = [ch for ch in dataset_vocab.chars if ch not in tokenizer.stoi]
+    if tokenizer.kind != dataset_vocab.kind or (tokenizer.kind == "bpe" and tokenizer.merges != dataset_vocab.merges):
+        log(f"The dataset '{dataset_name}' doesn't use the same tokenizer as this model, so it can't be trained on it. "
+            "(Was the dataset rebuilt?)")
+        return
+    unknown = [] if tokenizer.kind == "bpe" else [ch for ch in dataset_vocab.chars if ch not in tokenizer.stoi]
     if unknown:
         log(f"The dataset '{dataset_name}' has characters this model doesn't know ({show_chars(unknown[:30])}), "
             "so it can't be trained on it. (Was the dataset rebuilt with different text?)")
         return
     # Another dataset numbers its chars differently: remap[dataset id] = the model's id for that char
     remap = None
-    if dataset_vocab.chars != tokenizer.chars:
+    if tokenizer.kind == "char" and dataset_vocab.chars != tokenizer.chars:
         remap = torch.tensor([tokenizer.stoi[ch] for ch in dataset_vocab.chars])
 
     device = model_store.get_device()

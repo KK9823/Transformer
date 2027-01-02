@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A character-level GPT-style transformer written from scratch in PyTorch. There are two front ends over the same code in `utils/`, and they share the same saved models and datasets:
+A GPT-style transformer written from scratch in PyTorch, with a character-level or BPE tokenizer. There are two front ends over the same code in `utils/`, and they share the same saved models and datasets:
 - `main.py`: a terminal menu.
 - `gui.py`: a Gradio 6 app with Generate, Chat, Train, Models and Data tabs.
 
@@ -30,9 +30,17 @@ There is no test suite, linter or build step. To check a change, write a throwaw
 - `<|endoftext|>` is mapped by `prepare_text` to one private-use character, `EOT_CHAR = "\U000F0000"`. It is one token and it marks story boundaries.
 - `codepoints()` turns text into tensors in bulk. Don't loop over big text in Python.
 
+**BPE tokenizer** (`utils/BPETokenizer.py`, written from scratch)
+- Byte-level like GPT-2: ids 0-255 are bytes, 256 is `<|endoftext|>`, 257+ are merges in the order learned. `SPLIT` pre-splits text into words/numbers/punctuation/spaces, and merges never cross those pieces.
+- `train()` updates pair counts incrementally (with a heap), so it is fast in Python. Merges are learned from about `config.bpe_sample_chars` of the text, spread over all of it. Encoding caches each word's ids.
+- `utils/tokenizers.py` `load_tokenizer()` reads either kind of `vocab.json` (a list of chars means char; `{"type": "bpe", ...}` means BPE). `kind_of(info)` reads `"tokenizer"` from a dataset's or model's info.json. If it's missing, the kind is `"char"`, so old models and datasets work unchanged.
+- Dataset info has `tokens` (the length of data.bin) next to `characters`. Use `datasets.token_count(info)`, because old datasets only have `characters`.
+- A BPE loss is per token. `model_store.format_loss` also shows it per character so it can be compared with char models.
+- Not supported yet: fine-tuning with BPE (`finetune_problem` refuses it).
+
 **Datasets** (`utils/datasets.py`, stored in `data/datasets/<name>/`)
 - Each dataset folder has:
-  - `data.bin`: token ids as uint8/int16, memory-mapped so they don't need to fit in RAM. TinyStories is about 1.9 GB.
+  - `data.bin`: token ids as uint8/int16/int32, memory-mapped so they don't need to fit in RAM. TinyStories is about 1.9 GB.
   - `boundaries.pt`: positions where stories end.
   - `vocab.json`, `info.json`.
 - Datasets are built in streamed pieces from files in `data/processed`. Punctuation cleanup is optional.

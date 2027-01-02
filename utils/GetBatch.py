@@ -25,7 +25,7 @@ class Windows:
 # Generates a random batch from the data
 # Returns: x - input batch (batch_size, block_size)
 #          y - expected output batch (batch_size, block_size)
-# (data is stored compactly as uint8/int16, so it is converted to long here for the model)
+# (data is stored compactly as uint8/int16/int32, so it is converted to long here for the model)
 def get_batch(data, windows, block_size, batch_size):
     ix = windows.sample(batch_size).tolist()
     x = torch.stack([data[i:i+block_size] for i in ix]).long()

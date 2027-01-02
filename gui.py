@@ -16,6 +16,7 @@ import torch
 import config
 from utils import datasets, dialogues, model_store
 from utils.chat import Conversation, clean_message, generate_reply
+from utils.tokenizers import KINDS, kind_of
 from utils.training import finetune_problem, start_finetune, steps_per_pass, train
 
 DEVICE = model_store.get_device()
@@ -61,10 +62,9 @@ def model_summary(name):
         return ""
     info = model_store.load_info(name)
     pr = info["progress"]
-    best = f"{pr['best_val_loss']:.4f}" if pr["best_val_loss"] is not None else "-"
     return (f"{model_store.format_params(info['parameters'])} params, {pr['steps_trained']:,} steps on "
-            f"`{info['dataset']['name']}`, best val loss {best}. "
-            f"Remembers the last {info['hyperparameters']['block_size']} characters.")
+            f"`{info['dataset']['name']}`, best val loss {model_store.format_loss(info, pr['best_val_loss'])}. "
+            f"Remembers the last {model_store.context_text(info)}.")
 
 
 # Loaded models are kept in memory so each generation doesn't reload them from disk.
@@ -245,7 +245,7 @@ def generate(name, prompt, length, temperature, top_k):
     if unknown:
         raise gr.Error(f"These characters aren't in the training data, please remove them: {' '.join(unknown)}")
 
-    # One character at a time so the text appears as it is written
+    # One token at a time so the text appears as it is written
     idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(DEVICE)
     new_ids = []
     for i in range(int(length)):
@@ -280,7 +280,7 @@ def chat_view(state):
 
 def start_chat(name, user_name, bot_name, opening):
     _, tokenizer, _ = load_model(name)
-    if '"' not in tokenizer.stoi:
+    if tokenizer.unknown_chars('"'):
         raise gr.Error("This model's training data has no \" quotes, so it can't write dialogue.")
     user_name = check_known(user_name, tokenizer, "Your character's name")
     bot_name = check_known(bot_name, tokenizer, "The model's character's name")
@@ -341,7 +341,7 @@ def reset_chat(state):
 # ---------- Train ----------
 
 def dataset_choices():
-    return [(f"{d['name']}  ({d['characters']:,} chars, {len(d['files'])} files)", d["name"])
+    return [(f"{d['name']}  ({d['characters']:,} chars, {len(d['files'])} files, {KINDS[kind_of(d)]})", d["name"])
             for d in datasets.list_datasets()]
 
 
@@ -499,11 +499,11 @@ def finetune(name, dataset_name, as_copy, copy_name, steps, learning_rate):
 # ---------- Models ----------
 
 def models_table():
-    rows = [[m["name"], m["dataset"]["name"], model_store.format_params(m["parameters"]),
+    rows = [[m["name"], m["dataset"]["name"], kind_of(m), model_store.format_params(m["parameters"]),
              f"{m['progress']['steps_trained']:,} / {m['training']['max_steps']:,}",
-             f"{m['progress']['best_val_loss']:.4f}" if m["progress"]["best_val_loss"] is not None else "-"]
+             model_store.format_loss(m, m["progress"]["best_val_loss"])]
             for m in model_store.list_models()]
-    return pd.DataFrame(rows, columns=["Name", "Dataset", "Params", "Steps", "Best val loss"])
+    return pd.DataFrame(rows, columns=["Name", "Dataset", "Tokenizer", "Params", "Steps", "Best val loss"])
 
 
 def model_details(name):
@@ -666,7 +666,7 @@ def conversion_choices():
     return [("(no model: keep every character)", "")] + [(n, n) for n in model_names()]
 
 
-def build_dataset(files, name, clean):
+def build_dataset(files, name, clean, kind, vocab_size):
     if not files:
         raise gr.Error("Pick at least one file.")
     name = (name or "").strip()
@@ -674,6 +674,8 @@ def build_dataset(files, name, clean):
         raise gr.Error("Give the dataset a name: only letters, numbers, - and _ (max 50 characters).")
     if datasets.dataset_exists(name):
         raise gr.Error(f"A dataset called '{name}' already exists.")
+    if kind == "bpe" and not (vocab_size and 257 <= vocab_size <= 65_536):
+        raise gr.Error("The BPE vocab size must be from 257 to 65,536.")
 
     # Build in a thread so the progress can be shown while it works
     latest = {"message": "starting"}
@@ -685,7 +687,8 @@ def build_dataset(files, name, clean):
 
     def work():
         try:
-            result["info"] = datasets.build_dataset(name, files, clean=clean, progress=progress)
+            result["info"] = datasets.build_dataset(name, files, clean=clean, progress=progress, tokenizer=kind,
+                                                    vocab_size=vocab_size if kind == "bpe" else None)
         except Exception as e:
             result["error"] = e
 
@@ -698,17 +701,20 @@ def build_dataset(files, name, clean):
     if "error" in result:
         raise gr.Error(f"Building failed: {result['error']}")
     info = result["info"]
-    yield (f"Built dataset **{name}**: {info['characters']:,} characters, {info['stories']:,} stories/files, "
+    tokens = (f" ({info['tokens']:,} tokens, {info['characters'] / info['tokens']:.2f} characters per token)"
+              if kind == "bpe" else "")
+    yield (f"Built dataset **{name}**: {info['characters']:,} characters{tokens}, {info['stories']:,} stories/files, "
            f"vocab size {info['vocab_size']}."), datasets_table()
 
 
 def datasets_table():
     models = model_store.list_models()
-    rows = [[d["name"], f"{d['characters']:,}", f"{d['stories']:,}" if "stories" in d else "-", d["vocab_size"],
+    rows = [[d["name"], kind_of(d), f"{d['characters']:,}", f"{datasets.token_count(d):,}",
+             f"{d['stories']:,}" if "stories" in d else "-", d["vocab_size"],
              sum(m["dataset"]["name"] == d["name"] for m in models),
              ", ".join(f.removesuffix(".txt").removesuffix("_processed") for f in d["files"])]
             for d in datasets.list_datasets()]
-    return pd.DataFrame(rows, columns=["Name", "Characters", "Stories", "Vocab", "Models", "Files"])
+    return pd.DataFrame(rows, columns=["Name", "Tokenizer", "Characters", "Tokens", "Stories", "Vocab", "Models", "Files"])
 
 
 def refresh_data_tab(raw, processed, dataset, conversations):
@@ -755,11 +761,11 @@ def build_ui():
                     gen_model = gr.Dropdown(label="Model", **initial(generate_choices()))
                     gen_info = gr.Markdown()
                     gen_length = gr.Slider(1, 3000, value=config.default_length, step=1,
-                                           label="Length (characters)")
+                                           label="Length (characters, or tokens for a BPE model)")
                     gen_temperature = gr.Slider(0.1, 2.0, value=config.temperature, step=0.05, label="Temperature",
                                                 info="Below 1 is more predictable, above 1 more random")
                     gen_top_k = gr.Slider(0, 100, value=config.top_k or 0, step=1, label="Top k",
-                                          info="Only pick from the k most likely characters (0 = off)")
+                                          info="Only pick from the k most likely characters or tokens (0 = off)")
                 with gr.Column(scale=2):
                     gen_prompt = gr.Textbox(label="Prompt", lines=3, placeholder="Once upon a time")
                     with gr.Row():
@@ -792,7 +798,7 @@ def build_ui():
                                                      label="Temperature")
                         chat_top_k = gr.Slider(0, 100, value=config.chat_top_k or 0, step=1, label="Top k (0 = off)")
                         chat_max_reply = gr.Slider(10, 500, value=config.chat_max_reply, step=10,
-                                                   label="Longest reply (characters)")
+                                                   label="Longest reply (characters, or tokens for a BPE model)")
                 with gr.Column(scale=2):
                     chatbot = gr.Chatbot(label="Chat", height=420)
                     with gr.Row():
@@ -972,6 +978,14 @@ def build_ui():
             build_clean = gr.Checkbox(label="Clean up punctuation (recommended)", value=True,
                                       info="Curly quotes and long dashes become plain \" ' -, garbled characters "
                                            "like \u00e2\u20ac\u2122 are fixed. Your files aren't changed.")
+            with gr.Row():
+                build_kind = gr.Radio([(label, kind) for kind, label in KINDS.items()], value="char",
+                                      label="Tokenizer",
+                                      info="BPE tokens are pieces of words learned from the text: sequences get "
+                                           "about 4x shorter, so a model sees more text at once")
+                build_vocab = gr.Number(label="BPE vocab size", value=config.bpe_vocab_size, precision=0,
+                                        minimum=257, maximum=65_536, visible=False)
+            build_kind.change(lambda k: gr.update(visible=k == "bpe"), build_kind, build_vocab)
             build_button = gr.Button("Build dataset", variant="primary")
             build_message = gr.Markdown()
 
@@ -994,7 +1008,8 @@ def build_ui():
                               [conv_message, build_files])
             raw_button.click(clean_raw_file, [raw_file, raw_overwrite], [raw_message, build_files])
             build_all.click(lambda: gr.update(value=datasets.list_processed_files()), None, build_files)
-            build_button.click(build_dataset, [build_files, build_name, build_clean], [build_message, data_df]) \
+            build_button.click(build_dataset, [build_files, build_name, build_clean, build_kind, build_vocab],
+                               [build_message, data_df]) \
                 .then(refresh_data_tab, data_inputs, data_outputs)
             data_delete.click(ask_delete_dataset, data_pick, [data_confirm, data_confirm_text])
             data_no.click(lambda: gr.update(visible=False), None, data_confirm)

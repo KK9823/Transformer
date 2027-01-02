@@ -8,6 +8,7 @@
 import torch
 
 import config
+from utils.CharTokenizer import EOT
 from utils.datasets import clean_punctuation
 
 SENTENCE_ENDS = ".!?"
@@ -29,23 +30,24 @@ class Conversation:
         """The whole conversation as story text."""
         return "\n".join([self.opening] + [self.line(s, t) for s, t in self.turns])
 
-    def prompt(self, max_chars):
+    def prompt(self, max_length, measure=len):
         """The text given to the model: the opening and as many of the most recent turns as fit in
-        max_chars (the model's block_size), followed by the start of the reply. Older turns are dropped
-        whole instead of being cut in the middle."""
+        max_length (the model's block_size), followed by the start of the reply. Older turns are dropped
+        whole instead of being cut in the middle.
+        measure(text): the length of a line in tokens (len, so characters, for a char model)."""
         reply_start = f'{self.bot_name} said, "'
         lines = [self.line(s, t) for s, t in self.turns]
 
         kept = []
-        used = len(reply_start)
+        used = measure(reply_start)
         for line in reversed(lines):
-            if used + len(line) + 1 > max_chars and kept:
+            if used + measure(line) + 1 > max_length and kept:
                 break
             kept.insert(0, line)
-            used += len(line) + 1
+            used += measure(line) + 1
 
         # Keep the opening too if there is room, it tells the model who is talking
-        if used + len(self.opening) + 1 <= max_chars:
+        if used + measure(self.opening) + 1 <= max_length:
             kept.insert(0, self.opening)
         return "\n".join(kept + [reply_start])
 
@@ -57,9 +59,10 @@ def clean_message(text):
 
 
 def chat_stop_tokens(tokenizer):
-    """The reply ends at a closing quote, a new line or the end of the story."""
-    return [tokenizer.stoi[ch] for ch in ('"', "\n") if ch in tokenizer.stoi] + \
-           ([tokenizer.eot_id] if tokenizer.eot_id is not None else [])
+    """The reply ends at a closing quote, a new line or the end of the story.
+    With BPE a quote can be part of a bigger token (like !"), so every token that contains one stops it."""
+    return [i for i in range(tokenizer.vocab_size())
+            if i == tokenizer.eot_id or '"' in tokenizer.decode([i]) or "\n" in tokenizer.decode([i])]
 
 
 def generate_reply(model, tokenizer, conversation, device, attempts=3,
@@ -77,22 +80,26 @@ def generate_reply(model, tokenizer, conversation, device, attempts=3,
 
 
 def _sample_reply(model, tokenizer, conversation, device, temperature, top_k, max_reply):
-    prompt = conversation.prompt(model.block_size)
+    measure = len if tokenizer.kind == "char" else (lambda text: len(tokenizer.encode(text)))
+    prompt = conversation.prompt(model.block_size, measure)
     idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(device)
     out = model.generate(idx, max_reply, temperature=temperature, top_k=top_k,
                          stop_token=chat_stop_tokens(tokenizer))
-    new_ids = out[0, idx.size(1):].tolist()
-    finished = bool(new_ids) and tokenizer.itos[new_ids[-1]] == '"'
-    reply = tokenizer.decode(new_ids)
+    text = tokenizer.decode(out[0, idx.size(1):].tolist())
+    # The reply is the text up to the first quote, new line or end of the story
+    ends = [i for i in (text.find('"'), text.find("\n"), text.find(EOT)) if i >= 0]
+    end = min(ends) if ends else len(text)
+    finished = end < len(text) and text[end] == '"'
+    reply = text[:end]
 
     if finished:
-        reply = reply[:-1].rstrip()
+        reply = reply.rstrip()
         # Stories often write "Let's go," said Tom. so the line can end with a comma
         if reply.endswith(","):
             reply = reply[:-1] + "."
     else:
         # The model didn't close the quote: cut the reply after its last full sentence
-        reply = reply.replace("<|endoftext|>", "").strip()
+        reply = reply.strip()
         last_end = max(reply.rfind(ch) for ch in SENTENCE_ENDS)
         if last_end > 0:
             reply = reply[:last_end + 1]

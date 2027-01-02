@@ -12,7 +12,7 @@ DEFAULT_PRESET = "medium"
 
 # What each model hyperparameter means (shown when choosing "custom")
 HYPERPARAMETER_HELP = {
-    "block_size": "How many characters the model processes at one time",
+    "block_size": "How many characters (or BPE tokens) the model processes at one time",
     "d_model":    "Each character is turned into a d_model dimensional vector",
     "n_heads":    "Number of attention heads (d_model must be divisible by n_heads)",
     "n_layers":   "Amount of times the transformer block is run",
@@ -39,6 +39,10 @@ FINETUNE = {
     "warmup_steps": 100,
     "max_steps": 3000,
 }
+
+# BPE tokenizer (tokens are pieces of words instead of single characters), picked when building a dataset
+bpe_vocab_size = 4096           # how many tokens: 256 bytes + <|endoftext|> + the learned merges
+bpe_sample_chars = 20_000_000   # how much of the text the merges are learned from (spread over all of it)
 
 use_amp = True                  # Mixed precision on Nvidia GPUs (faster, less memory). Ignored on cpu/mps
 

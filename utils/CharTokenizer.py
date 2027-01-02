@@ -19,6 +19,8 @@ def codepoints(text):
 
 
 class CharTokenizer:
+    kind = "char"
+
     def __init__(self, text=None, chars=None):
         # Either build the vocab from raw text, or use a saved list of chars
         if chars is None:

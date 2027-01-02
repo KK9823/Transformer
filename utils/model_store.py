@@ -1,6 +1,6 @@
 # Saved models. Each model has its own folder saved_models/<name>/ containing:
-#   info.json    hyperparameters, training settings, which dataset it was trained on, training progress
-#   vocab.json   copy of the dataset's vocab, so the model still works if the dataset is changed or deleted
+#   info.json    hyperparameters, training settings, which dataset and tokenizer ("char" or "bpe") it uses, progress
+#   vocab.json   copy of the dataset's tokenizer, so the model still works if the dataset is changed or deleted
 #   latest.pt    most recent weights + optimizer state (used to continue training)
 #   best.pt      weights with the lowest validation loss so far (used for generating text)
 
@@ -14,7 +14,7 @@ import torch
 
 import config
 from models.transformer import Transformer
-from utils.CharTokenizer import CharTokenizer
+from utils.tokenizers import KINDS, kind_of, load_tokenizer
 
 MODELS_DIR = "saved_models"
 
@@ -68,6 +68,7 @@ def create_model(name, dataset_info, hyperparameters, training):
         "name": name,
         "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "dataset": dataset_info,
+        "tokenizer": kind_of(dataset_info),
         "hyperparameters": hyperparameters,
         "parameters": count_parameters(hyperparameters, dataset_info["vocab_size"]),
         # lr_decay_steps: the learning rate schedule ends here, even if max_steps is raised later
@@ -104,7 +105,7 @@ def list_models():
 
 
 def load_vocab(name):
-    return CharTokenizer.load(path(name, "vocab.json"))
+    return load_tokenizer(path(name, "vocab.json"))
 
 
 def has_weights(name):
@@ -189,6 +190,30 @@ def delete_model(name):
     shutil.rmtree(model_dir(name))
 
 
+def chars_per_token(info):
+    """About how many characters one token is, from the model's dataset (1 for a char model)."""
+    ds = info["dataset"]
+    return ds["characters"] / ds["tokens"] if ds.get("tokens") else 1.0
+
+
+def context_text(info):
+    """How much text the model sees at once, e.g. "512 characters" or "256 tokens (about 1,000 characters)"."""
+    block = info["hyperparameters"]["block_size"]
+    if kind_of(info) == "char":
+        return f"{block:,} characters"
+    return f"{block:,} tokens (about {round(block * chars_per_token(info), -1):,.0f} characters)"
+
+
+def format_loss(info, loss):
+    """A loss as text. A BPE model's loss is per token, so it is also shown per character
+    (loss per token / characters per token), which can be compared with a char model's loss."""
+    if loss is None:
+        return "-"
+    if kind_of(info) == "char":
+        return f"{loss:.4f}"
+    return f"{loss:.4f} ({loss / chars_per_token(info):.4f} per character)"
+
+
 def format_params(n):
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}K"
 
@@ -196,9 +221,11 @@ def format_params(n):
 def describe(info):
     """Full details of a model as text."""
     hp, tr, pr, ds = info["hyperparameters"], info["training"], info["progress"], info["dataset"]
-    best = f"{pr['best_val_loss']:.4f} (at step {pr['best_step']:,})" if pr["best_val_loss"] is not None else "-"
-    last = (f"train {pr['last_train_loss']:.4f} | val {pr['last_val_loss']:.4f}"
+    best = (f"{format_loss(info, pr['best_val_loss'])} (at step {pr['best_step']:,})"
+            if pr["best_val_loss"] is not None else "-")
+    last = (f"train {format_loss(info, pr['last_train_loss'])} | val {format_loss(info, pr['last_val_loss'])}"
             if pr["last_val_loss"] is not None else "-")
+    tokens = f", {ds['tokens']:,} tokens" if kind_of(info) == "bpe" else ""
     files = [f for f in ("latest.pt", "best.pt") if os.path.exists(path(info["name"], f))]
 
     copied = f", copied from {info['copied_from']}" if "copied_from" in info else ""
@@ -206,7 +233,8 @@ def describe(info):
     lines = [
         f"Model: {info['name']}   (created {info['created']}{copied})",
         f"  Parameters:      {info['parameters']:,}",
-        f"  Dataset:         {ds['name']}  ({ds['characters']:,} chars, vocab {ds['vocab_size']})",
+        f"  Tokenizer:       {KINDS[kind_of(info)]}, sees {context_text(info)} at once",
+        f"  Dataset:         {ds['name']}  ({ds['characters']:,} chars{tokens}, vocab {ds['vocab_size']})",
         f"                   files: {', '.join(ds['files'])}",
         *[f"  Fine-tuned:      on {ft['dataset']} from step {ft['start_step']:,} ({ft['steps']:,} steps, "
           f"learning rate {ft['learning_rate']:g}), before that on {ft['from_dataset']}"

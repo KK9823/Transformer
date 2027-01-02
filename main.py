@@ -8,6 +8,7 @@ import config
 from utils import datasets, dialogues, model_store
 from utils.chat import Conversation, clean_message, generate_reply
 from utils.prompts import ask, ask_number, ask_yes_no, choose, choose_many, print_table
+from utils.tokenizers import KINDS, kind_of
 from utils.training import finetune_problem, start_finetune, steps_per_pass, train
 
 
@@ -41,7 +42,8 @@ def generate_text():
             print(f"These characters aren't in the training data, please remove them: {' '.join(unknown)}")
             continue
 
-        length = ask_number("Length of the output (characters)", config.default_length, min_value=1)
+        unit = "tokens" if tokenizer.kind == "bpe" else "characters"
+        length = ask_number(f"Length of the output ({unit})", config.default_length, min_value=1)
         idx = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long).to(device)
         idx = model.generate(idx, length, temperature=config.temperature, top_k=config.top_k,
                              stop_token=tokenizer.eot_id)
@@ -85,7 +87,7 @@ def chat():
     name = models[i]["name"]
     device = model_store.get_device()
     model, tokenizer, used = model_store.load_for_generation(name, device)
-    if '"' not in tokenizer.stoi:
+    if tokenizer.unknown_chars('"'):
         print("This model's training data has no \" quotes, so it can't write dialogue.")
         return
 
@@ -95,7 +97,7 @@ def chat():
     opening = ask_known("  Opening line", config.chat_opening.format(user=user_name, bot=bot_name), tokenizer)
     conversation = Conversation(user_name, bot_name, opening)
 
-    print(f"\nLoaded '{name}' ({used}) on {device}. It remembers about the last {model.block_size} characters.")
+    print(f"\nLoaded '{name}' ({used}) on {device}. It remembers about the last {model_store.context_text(models[i])}.")
     print(CHAT_HELP + "\n")
 
     while True:
@@ -164,7 +166,8 @@ def train_new_model():
         return
 
     i = choose("Which dataset should the model train on?",
-               [f"{d['name']}  ({d['characters']:,} chars, {len(d['files'])} files)" for d in all_datasets])
+               [f"{d['name']}  ({d['characters']:,} chars, {len(d['files'])} files, {KINDS[kind_of(d)]})"
+                for d in all_datasets])
     if i is None:
         return
     dataset_info = all_datasets[i]
@@ -299,10 +302,10 @@ def view_models():
 
     print()
     print_table(
-        ["Name", "Dataset", "Params", "Steps", "Best val loss"],
-        [[m["name"], m["dataset"]["name"], model_store.format_params(m["parameters"]),
+        ["Name", "Dataset", "Tokenizer", "Params", "Steps", "Best val loss"],
+        [[m["name"], m["dataset"]["name"], kind_of(m), model_store.format_params(m["parameters"]),
           f"{m['progress']['steps_trained']:,} / {m['training']['max_steps']:,}",
-          f"{m['progress']['best_val_loss']:.4f}" if m["progress"]["best_val_loss"] is not None else "-"]
+          model_store.format_loss(m, m["progress"]["best_val_loss"])]
          for m in models])
     print()
 
@@ -433,9 +436,22 @@ def build_dataset():
     clean = ask_yes_no("Clean up punctuation? (curly quotes and long dashes become plain \" ' -, "
                        "garbled characters like \u00e2\u20ac\u2122 are fixed; your files aren't changed)", default=True)
 
+    kind = choose("How should the text be split into tokens?",
+                  ["characters  one token per character (like the models so far)",
+                   "BPE         tokens are pieces of words, learned from the text (shorter sequences, "
+                   "so the model sees more text at once)"])
+    if kind is None:
+        return
+    kind = ["char", "bpe"][kind]
+    vocab_size = None
+    if kind == "bpe":
+        vocab_size = ask_number("How many tokens (vocab size)", config.bpe_vocab_size, min_value=257, max_value=65_536)
+
     print("Building (big files can take a few minutes)...")
-    info = datasets.build_dataset(name, [files[i] for i in chosen], clean=clean)
-    print(f"Built dataset '{name}': {info['characters']:,} characters, {info['stories']:,} stories/files, "
+    info = datasets.build_dataset(name, [files[i] for i in chosen], clean=clean, tokenizer=kind, vocab_size=vocab_size)
+    tokens = f" ({info['tokens']:,} tokens, {info['characters'] / info['tokens']:.2f} characters per token)" \
+        if kind == "bpe" else ""
+    print(f"Built dataset '{name}': {info['characters']:,} characters{tokens}, {info['stories']:,} stories/files, "
           f"vocab size {info['vocab_size']}.")
 
 
@@ -447,8 +463,9 @@ def view_datasets():
     models = model_store.list_models()
     print()
     print_table(
-        ["Name", "Characters", "Stories", "Vocab", "Models", "Files"],
-        [[d["name"], f"{d['characters']:,}", f"{d['stories']:,}" if "stories" in d else "-", d["vocab_size"],
+        ["Name", "Tokenizer", "Characters", "Tokens", "Stories", "Vocab", "Models", "Files"],
+        [[d["name"], kind_of(d), f"{d['characters']:,}", f"{datasets.token_count(d):,}",
+          f"{d['stories']:,}" if "stories" in d else "-", d["vocab_size"],
           sum(m["dataset"]["name"] == d["name"] for m in models),
           ", ".join(f.removesuffix(".txt").removesuffix("_processed") for f in d["files"])]
          for d in all_datasets])
